@@ -2,5 +2,7 @@
 //! Constructed in reverse time: from the final equilibrium proof backwards to CLI wiring.
 
 pub mod collapse;
+pub mod cow;
 pub mod field;
 pub mod oracle;
+pub mod tension;
