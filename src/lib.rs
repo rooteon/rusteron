@@ -3,3 +3,4 @@
 
 pub mod collapse;
 pub mod field;
+pub mod oracle;
