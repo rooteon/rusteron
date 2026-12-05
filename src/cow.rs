@@ -1,9 +1,8 @@
 use crate::field::{SuperpositionFactory, SuperpositionHandle};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// RAII guard for an ephemeral Copy-on-Write superposition directory (`W'`).
 /// Removes its directory (and any empty parent run/workspace buckets) on drop.
@@ -28,7 +27,6 @@ impl SuperpositionHandle for SuperpositionGuard {
 impl Drop for SuperpositionGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.branch_dir);
-        // Clean up empty ancestor dirs up to (but not including) `runs_root`
         let mut cur = self.branch_dir.parent();
         while let Some(p) = cur {
             if p == self.runs_root {
@@ -69,48 +67,55 @@ pub fn resolve_cache_root_with_base(source: &Path, cache_base: Option<&Path>) ->
     fallback
 }
 
-/// Clones `source` into an isolated superposition directory using `cp -a --reflink=auto`
-/// (zero-copy CoW on Btrfs/APFS/XFS, automatic byte-copy fallback elsewhere).
+/// Pure-Rust recursive CoW clone using `reflink_copy::reflink_or_copy` (zero-copy on
+/// Btrfs/APFS/XFS/ReFS, automatic byte-copy fallback elsewhere; zero shell subprocesses).
+fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .with_context(|| format!("stat {}", src_path.display()))?;
+
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dst_path)?;
+        } else if meta.is_dir() {
+            clone_tree_cow(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            reflink_copy::reflink_or_copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "reflink_or_copy {} -> {}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            let _ = fs::set_permissions(&dst_path, meta.permissions());
+        }
+    }
+    Ok(())
+}
+
+/// Clones `source` into an isolated superposition directory using pure-Rust `reflink_or_copy`.
 pub fn create_superposition(
     source: &Path,
     ws_hash: &str,
     run_id: &str,
     label: &str,
 ) -> Result<SuperpositionGuard> {
-    // Canonicalize source so a symlinked workspace root is never cloned as a symlink back to W.
     let canonical_source = fs::canonicalize(source)
         .with_context(|| format!("canonicalizing source workspace {}", source.display()))?;
     let runs_root = resolve_cache_root(&canonical_source);
     let short_hash = &ws_hash[..ws_hash.len().min(12)];
     let branch_dir = runs_root.join(short_hash).join(run_id).join(label);
 
-    if let Some(parent) = branch_dir.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating superposition parent {}", parent.display()))?;
-    }
     if branch_dir.exists() {
         fs::remove_dir_all(&branch_dir)?;
     }
 
-    let status = Command::new("cp")
-        .arg("-a")
-        .arg("--reflink=auto")
-        .arg(&canonical_source)
-        .arg(&branch_dir)
-        .status()
-        .context("invoking `cp -a --reflink=auto` for CoW superposition")?;
-
-    if !status.success() {
-        let fallback_status = Command::new("cp")
-            .arg("-a")
-            .arg(&canonical_source)
-            .arg(&branch_dir)
-            .status()
-            .context("invoking fallback `cp -a` for superposition")?;
-        if !fallback_status.success() {
-            bail!("failed to clone workspace into {}", branch_dir.display());
-        }
-    }
+    clone_tree_cow(&canonical_source, &branch_dir)?;
 
     Ok(SuperpositionGuard {
         branch_dir,
@@ -161,7 +166,6 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&cache).unwrap();
 
-        // Both `src` and `cache` live inside `base`, so they share the exact same `st_dev`.
         let resolved = resolve_cache_root_with_base(&src, Some(&cache));
         assert_eq!(resolved, cache.join("rusteron").join("runs"));
     }

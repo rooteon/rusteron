@@ -6,7 +6,7 @@ use rusteron::collapse::{
 use rusteron::config::{CONFIG_FILE_NAME, RusteronConfig, generate_starter_config};
 use rusteron::cow::CowSuperpositionFactory;
 use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation_with_initial};
-use rusteron::tension::{CommandTensionEvaluator, evaluate_tension};
+use rusteron::tension::{CommandTensionEvaluator, evaluate_tension, evaluate_tension_isolated};
 use rusteron::watch::watch_workspace;
 use rusteron::world::{list_tracked_files, merkle_hash};
 use serde::Deserialize;
@@ -68,6 +68,12 @@ enum Commands {
     },
     /// Antigravity Stop-hook receptor: silent when T==0 or no rusteron.toml, blocks stop when T>0
     HookStop,
+    /// Internal helper: applies Linux Landlock write-gate inside an unshare netns and execs `sh -c`.
+    #[command(hide = true)]
+    SandboxExec {
+        dir: PathBuf,
+        cmd: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -152,7 +158,20 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             Ok(ExitCode::from(0))
         }
         Commands::HookStop => run_hook_stop(),
+        Commands::SandboxExec { dir, cmd } => run_sandbox_exec(&dir, &cmd),
     }
+}
+
+fn run_sandbox_exec(dir: &Path, cmd: &str) -> Result<ExitCode> {
+    #[cfg(target_os = "linux")]
+    rusteron::tension::apply_landlock_write_gate(dir)?;
+
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(dir)
+        .exec();
+    Err(anyhow::anyhow!("exec sh failed: {err}"))
 }
 
 fn run_hook_stop() -> Result<ExitCode> {
@@ -235,6 +254,7 @@ fn run_relax_cmd(
     let tension_eval = CommandTensionEvaluator {
         invariants: cfg.invariant.clone(),
         timeout,
+        isolation: cfg.tension.clone(),
     };
 
     let oracle = cfg.build_oracle(oracle_override)?;
@@ -251,12 +271,13 @@ fn run_relax_cmd(
         run_id,
     };
 
-    // Hermetic T_0: even initial tension measurement runs inside a CoW snapshot so `W` is NEVER
-    // mutated by test/build side-effects before Collapse.
+    // Hermetic T_0: even initial tension measurement runs inside a CoW snapshot with full isolation
+    // so `W` is NEVER mutated by test/build side-effects before Collapse.
     let initial = {
         use rusteron::field::SuperpositionFactory;
         let t0_branch = cow.spawn(ws, "step-0-initial")?;
-        evaluate_tension(t0_branch.path(), &cfg.invariant, timeout)?.into_snapshot()
+        evaluate_tension_isolated(t0_branch.path(), &cfg.invariant, timeout, &cfg.tension)?
+            .into_snapshot()
     };
     if initial.energy == 0 && cli_intent.is_some() {
         validate_collapse_mode(mode, false)?;

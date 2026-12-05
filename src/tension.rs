@@ -3,27 +3,21 @@ use crate::oracle::{MAX_TAIL_BYTES, truncate_tail, wait_with_timeout};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn read_bounded_tail<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut ring = VecDeque::with_capacity(max_bytes.min(8192));
-    let mut buf = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        for &b in &buf[..n] {
-            if ring.len() == max_bytes {
-                ring.pop_front();
-            }
-            ring.push_back(b);
-        }
-    }
-    ring.into_iter().collect()
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TensionIsolation {
+    /// Run invariants inside an isolated offline network namespace (`unshare -rn`) when supported.
+    #[serde(default)]
+    pub offline: bool,
+    /// Enforce kernel Landlock write-boundary (`Read = /`, `Write = ONLY W'`) on Linux.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,24 +78,133 @@ impl TensionReport {
     }
 }
 
+fn read_bounded_tail<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut ring = VecDeque::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if ring.len() == max_bytes {
+                ring.pop_front();
+            }
+            ring.push_back(b);
+        }
+    }
+    ring.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_landlock_write_gate(writable_dir: &Path) -> std::io::Result<()> {
+    use landlock::{
+        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    };
+
+    let abi = ABI::V5;
+    let ro = AccessFs::from_read(abi);
+    let rw = AccessFs::from_all(abi);
+
+    let mut ruleset = Ruleset::default()
+        .handle_access(rw)
+        .map_err(std::io::Error::other)?
+        .create()
+        .map_err(std::io::Error::other)?;
+
+    if let Ok(root_fd) = PathFd::new("/") {
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(root_fd, ro))
+            .map_err(std::io::Error::other)?;
+    }
+    if let Ok(dev_null) = PathFd::new("/dev/null") {
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(
+                dev_null,
+                AccessFs::WriteFile | AccessFs::ReadFile,
+            ))
+            .map_err(std::io::Error::other)?;
+    }
+    let w_fd = PathFd::new(writable_dir).map_err(std::io::Error::other)?;
+    ruleset = ruleset
+        .add_rule(PathBeneath::new(w_fd, rw))
+        .map_err(std::io::Error::other)?;
+
+    ruleset.restrict_self().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 pub fn evaluate_tension(
     dir: &Path,
     invariants: &[InvariantSpec],
     timeout: Duration,
 ) -> Result<TensionReport> {
+    evaluate_tension_isolated(dir, invariants, timeout, &TensionIsolation::default())
+}
+
+pub fn evaluate_tension_isolated(
+    dir: &Path,
+    invariants: &[InvariantSpec],
+    timeout: Duration,
+    isolation: &TensionIsolation,
+) -> Result<TensionReport> {
     let mut energy = 0u64;
     let mut results = Vec::with_capacity(invariants.len());
 
+    // Ephemeral TMPDIR inside `dir` so offline/sandboxed tools never need `/tmp` writes.
+    let tmp_dir: Option<PathBuf> = if isolation.offline || isolation.sandbox {
+        let p = dir.join(".rusteron-tmp");
+        let _ = fs::create_dir_all(&p);
+        Some(p)
+    } else {
+        None
+    };
+
+    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+
     for inv in invariants {
         let start = Instant::now();
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(&inv.run)
-            .current_dir(dir)
+        let mut cmd = if isolation.offline && isolation.sandbox && cfg!(target_os = "linux") {
+            // Order matters in Linux kernel: `unshare -rn` must map uid/gid BEFORE Landlock locks
+            // down writes; our hidden `sandbox-exec` subcommand then applies Landlock and execs `sh`.
+            let exe = std::env::current_exe().context("resolving current rusteron executable")?;
+            let mut c = Command::new("unshare");
+            c.arg("-rn")
+                .arg(exe)
+                .arg("sandbox-exec")
+                .arg(&canonical_dir)
+                .arg(&inv.run);
+            c
+        } else if isolation.offline && cfg!(target_os = "linux") {
+            let mut c = Command::new("unshare");
+            c.args(["-rn", "sh", "-c", &inv.run]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", &inv.run]);
+            c
+        };
+
+        cmd.current_dir(&canonical_dir)
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(ref td) = tmp_dir {
+            cmd.env("TMPDIR", td);
+        }
+
+        #[cfg(target_os = "linux")]
+        if isolation.sandbox && !isolation.offline {
+            let writable = canonical_dir.clone();
+            // SAFETY: pre_exec runs in the forked child before exec; apply_landlock_write_gate
+            // performs only Linux Landlock syscalls on owned paths.
+            unsafe {
+                cmd.pre_exec(move || apply_landlock_write_gate(&writable));
+            }
+        }
+
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning invariant `{}` (`{}`)", inv.name, inv.run))?;
 
@@ -154,17 +257,25 @@ pub fn evaluate_tension(
         });
     }
 
+    if let Some(ref td) = tmp_dir {
+        let _ = fs::remove_dir_all(td);
+    }
+
     Ok(TensionReport { energy, results })
 }
 
 pub struct CommandTensionEvaluator {
     pub invariants: Vec<InvariantSpec>,
     pub timeout: Duration,
+    pub isolation: TensionIsolation,
 }
 
 impl TensionEvaluator for CommandTensionEvaluator {
     fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
-        Ok(evaluate_tension(dir, &self.invariants, self.timeout)?.into_snapshot())
+        Ok(
+            evaluate_tension_isolated(dir, &self.invariants, self.timeout, &self.isolation)?
+                .into_snapshot(),
+        )
     }
 }
 

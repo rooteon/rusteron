@@ -413,10 +413,128 @@ impl OracleRunner for PatchCmdOracle {
     }
 }
 
+pub const PATCH_JSON_SCHEMA: &str = r#"{"type":"object","required":["ops"],"properties":{"ops":{"type":"array","items":{"type":"object","required":["op","path"],"properties":{"op":{"enum":["write","delete"]},"path":{"type":"string"},"content":{"type":"string"}}}}}}"#;
+
+#[derive(Debug, Clone)]
+pub struct AgyPatchOracle {
+    pub binary: String,
+    pub args: Vec<String>,
+    pub timeout: Duration,
+}
+
+impl AgyPatchOracle {
+    pub fn build_command_args(&self, prompt: &str) -> Vec<String> {
+        let mut argv = vec![
+            "-p".to_string(),
+            prompt.to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--json-schema".to_string(),
+            PATCH_JSON_SCHEMA.to_string(),
+            "--print-timeout".to_string(),
+            format!("{}s", self.timeout.as_secs().max(1)),
+            "--disable-slash-commands".to_string(),
+        ];
+        for arg in &self.args {
+            if arg != "--disable-slash-commands" && arg != "--mode" && arg != "accept-edits" {
+                argv.push(arg.clone());
+            }
+        }
+        argv
+    }
+}
+
+impl OracleRunner for AgyPatchOracle {
+    fn relax(
+        &self,
+        branch_dir: &Path,
+        tracked_files: &[PathBuf],
+        intents: &[String],
+        tension: &TensionSnapshot,
+    ) -> Result<OracleOutcome> {
+        let proj = build_patch_projection(branch_dir, tracked_files, intents, tension);
+        let prompt = format!(
+            "You are a zero-disk-access relaxation oracle. Return ONLY a JSON object matching the schema with `ops` to reduce Tension to 0.\n\n{}",
+            serde_json::to_string(&proj)?
+        );
+        let argv = self.build_command_args(&prompt);
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let empty_dir = std::env::temp_dir().join(format!(
+            "rusteron-agy-patch-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&empty_dir)?;
+        struct EmptyDirGuard(PathBuf);
+        impl Drop for EmptyDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = EmptyDirGuard(empty_dir.clone());
+
+        let mut child = Command::new(&self.binary)
+            .args(&argv)
+            .current_dir(&empty_dir)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawning agy patch oracle `{}`", self.binary))?;
+
+        let stdout_reader = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut limited = stdout.take(MAX_PATCH_STDOUT_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let grace = self.timeout + Duration::from_secs(10);
+        let wait_res = wait_with_timeout(&mut child, grace);
+        let stdout_bytes = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        match wait_res {
+            Ok(status) if status.success() => {
+                // `agy --output-format json` may wrap structured output under `.structured_output` or `.result`.
+                let patch: PatchPayload = serde_json::from_slice(&stdout_bytes)
+                    .or_else(|_| {
+                        let v: serde_json::Value = serde_json::from_slice(&stdout_bytes)?;
+                        if let Some(so) = v.get("structured_output") {
+                            serde_json::from_value(so.clone())
+                        } else if let Some(res) = v.get("result").and_then(|r| r.as_str()) {
+                            serde_json::from_str(res)
+                        } else {
+                            serde_json::from_value(v)
+                        }
+                    })
+                    .map_err(|e| anyhow::anyhow!("invalid patch JSON from agy: {e}"))?;
+
+                match apply_patch_to_dir(branch_dir, &patch) {
+                    Ok(()) => Ok(OracleOutcome::Succeeded),
+                    Err(e) => Ok(OracleOutcome::Failed(format!("rejected patch: {e}"))),
+                }
+            }
+            Ok(status) => Ok(OracleOutcome::Failed(format!(
+                "agy patch oracle exited with status {status}"
+            ))),
+            Err(e) => Ok(OracleOutcome::Failed(e.to_string())),
+        }
+    }
+}
+
 pub enum AnyOracle {
     Cmd(CmdOracle),
     PatchCmd(PatchCmdOracle),
     Agy(AgyOracle),
+    AgyPatch(AgyPatchOracle),
 }
 
 impl OracleRunner for AnyOracle {
@@ -431,6 +549,7 @@ impl OracleRunner for AnyOracle {
             AnyOracle::Cmd(c) => c.relax(branch_dir, tracked_files, intents, tension),
             AnyOracle::PatchCmd(p) => p.relax(branch_dir, tracked_files, intents, tension),
             AnyOracle::Agy(a) => a.relax(branch_dir, tracked_files, intents, tension),
+            AnyOracle::AgyPatch(ap) => ap.relax(branch_dir, tracked_files, intents, tension),
         }
     }
 }

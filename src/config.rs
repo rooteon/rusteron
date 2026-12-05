@@ -1,6 +1,6 @@
 use crate::collapse::CollapseMode;
-use crate::oracle::{AgyOracle, AnyOracle, CmdOracle, PatchCmdOracle};
-use crate::tension::InvariantSpec;
+use crate::oracle::{AgyOracle, AgyPatchOracle, AnyOracle, CmdOracle, PatchCmdOracle};
+use crate::tension::{InvariantSpec, TensionIsolation};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -104,6 +104,8 @@ pub struct RusteronConfig {
     #[serde(default)]
     pub field: FieldConfig,
     #[serde(default)]
+    pub tension: TensionIsolation,
+    #[serde(default)]
     pub invariant: Vec<InvariantSpec>,
     #[serde(default)]
     pub intent: Vec<IntentSpec>,
@@ -155,11 +157,21 @@ impl RusteronConfig {
         let kind = kind_override.unwrap_or(self.oracle.kind.as_str());
         let timeout = Duration::from_secs(self.oracle.timeout_secs.max(1));
         match kind {
-            "agy" => Ok(AnyOracle::Agy(AgyOracle {
-                binary: "agy".to_string(),
-                args: self.oracle.args.clone(),
-                timeout,
-            })),
+            "agy" => {
+                if self.oracle.mode == "patch" {
+                    Ok(AnyOracle::AgyPatch(AgyPatchOracle {
+                        binary: "agy".to_string(),
+                        args: self.oracle.args.clone(),
+                        timeout,
+                    }))
+                } else {
+                    Ok(AnyOracle::Agy(AgyOracle {
+                        binary: "agy".to_string(),
+                        args: self.oracle.args.clone(),
+                        timeout,
+                    }))
+                }
+            }
             "cmd" => {
                 if self.oracle.command.trim().is_empty() {
                     bail!("oracle.command must be set in rusteron.toml to use --oracle cmd");
