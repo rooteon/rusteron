@@ -2,10 +2,29 @@ use crate::field::{FailingInvariant, TensionEvaluator, TensionSnapshot};
 use crate::oracle::{MAX_TAIL_BYTES, truncate_tail, wait_with_timeout};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+fn read_bounded_tail<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut ring = VecDeque::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if ring.len() == max_bytes {
+                ring.pop_front();
+            }
+            ring.push_back(b);
+        }
+    }
+    ring.into_iter().collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvariantSpec {
@@ -79,28 +98,25 @@ pub fn evaluate_tension(
             .arg("-c")
             .arg(&inv.run)
             .current_dir(dir)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawning invariant `{}` (`{}`)", inv.name, inv.run))?;
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
         let stdout_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut p) = stdout_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
+            stdout_pipe
+                .map(|p| read_bounded_tail(p, MAX_TAIL_BYTES * 2))
+                .unwrap_or_default()
         });
         let stderr_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut p) = stderr_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
+            stderr_pipe
+                .map(|p| read_bounded_tail(p, MAX_TAIL_BYTES * 2))
+                .unwrap_or_default()
         });
 
         let wait_res = wait_with_timeout(&mut child, timeout);

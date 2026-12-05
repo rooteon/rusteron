@@ -1,7 +1,8 @@
-use crate::field::{FailingInvariant, OracleRunner, TensionSnapshot};
+use crate::field::{FailingInvariant, OracleOutcome, OracleRunner, TensionSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -103,6 +104,19 @@ pub fn render_prompt(proj: &Projection) -> String {
     out
 }
 
+pub fn kill_process_group(child: &mut Child) {
+    let pid = child.id();
+    // Kill entire process group (children + grandchildren) spawned with process_group(0).
+    let _ = Command::new("kill")
+        .args(["-9", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -110,8 +124,7 @@ pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::pr
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_group(child);
             bail!("process timed out after {:?}", timeout);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -131,7 +144,7 @@ impl OracleRunner for CmdOracle {
         tracked_files: &[PathBuf],
         intents: &[String],
         tension: &TensionSnapshot,
-    ) -> Result<()> {
+    ) -> Result<OracleOutcome> {
         let proj = build_projection(tracked_files, intents, tension);
         let payload = serde_json::to_vec(&proj)?;
 
@@ -139,21 +152,32 @@ impl OracleRunner for CmdOracle {
             .arg("-c")
             .arg(&self.command)
             .current_dir(branch_dir)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("spawning cmd oracle `{}`", self.command))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload);
+        // Write payload on a background thread so >64KB payloads never deadlock the parent.
+        let stdin_writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            })
+        });
+
+        let wait_res = wait_with_timeout(&mut child, self.timeout);
+        if let Some(handle) = stdin_writer {
+            let _ = handle.join();
         }
 
-        let status = wait_with_timeout(&mut child, self.timeout)?;
-        if !status.success() {
-            bail!("cmd oracle exited with status {status}");
+        match wait_res {
+            Ok(status) if status.success() => Ok(OracleOutcome::Succeeded),
+            Ok(status) => Ok(OracleOutcome::Failed(format!(
+                "cmd oracle exited with status {status}"
+            ))),
+            Err(e) => Ok(OracleOutcome::Failed(e.to_string())),
         }
-        Ok(())
     }
 }
 
@@ -184,7 +208,7 @@ impl OracleRunner for AgyOracle {
         tracked_files: &[PathBuf],
         intents: &[String],
         tension: &TensionSnapshot,
-    ) -> Result<()> {
+    ) -> Result<OracleOutcome> {
         let proj = build_projection(tracked_files, intents, tension);
         let prompt = render_prompt(&proj);
         let argv = self.build_command_args(&prompt);
@@ -192,19 +216,21 @@ impl OracleRunner for AgyOracle {
         let mut child = Command::new(&self.binary)
             .args(&argv)
             .current_dir(branch_dir)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("spawning agy oracle `{}`", self.binary))?;
 
-        // Give agy slightly more wall-clock grace than --print-timeout before hard kill
         let grace = self.timeout + Duration::from_secs(10);
-        let status = wait_with_timeout(&mut child, grace)?;
-        if !status.success() {
-            bail!("agy oracle exited with status {status}");
+        match wait_with_timeout(&mut child, grace) {
+            Ok(status) if status.success() => Ok(OracleOutcome::Succeeded),
+            Ok(status) => Ok(OracleOutcome::Failed(format!(
+                "agy oracle exited with status {status}"
+            ))),
+            Err(e) => Ok(OracleOutcome::Failed(e.to_string())),
         }
-        Ok(())
     }
 }
 
@@ -220,7 +246,7 @@ impl OracleRunner for AnyOracle {
         tracked_files: &[PathBuf],
         intents: &[String],
         tension: &TensionSnapshot,
-    ) -> Result<()> {
+    ) -> Result<OracleOutcome> {
         match self {
             AnyOracle::Cmd(c) => c.relax(branch_dir, tracked_files, intents, tension),
             AnyOracle::Agy(a) => a.relax(branch_dir, tracked_files, intents, tension),
@@ -253,9 +279,10 @@ mod tests {
             }],
         };
 
-        oracle
+        let res = oracle
             .relax(dir.path(), &[PathBuf::from("src/main.rs")], &["fix it".into()], &snap)
             .unwrap();
+        assert!(matches!(res, OracleOutcome::Succeeded));
 
         let received = fs::read_to_string(dir.path().join("received.json")).unwrap();
         let parsed: Projection = serde_json::from_str(&received).unwrap();
@@ -273,8 +300,11 @@ mod tests {
         };
         let snap = TensionSnapshot { energy: 10, failing: vec![] };
         let start = Instant::now();
-        let err = oracle.relax(dir.path(), &[], &[], &snap).unwrap_err();
-        assert!(err.to_string().contains("timed out"));
+        let res = oracle.relax(dir.path(), &[], &[], &snap).unwrap();
+        match res {
+            OracleOutcome::Failed(msg) => assert!(msg.contains("timed out"), "got: {msg}"),
+            OracleOutcome::Succeeded => panic!("expected timeout failure"),
+        }
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 

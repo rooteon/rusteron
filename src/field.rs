@@ -39,14 +39,23 @@ pub trait TensionEvaluator: Sync {
     fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot>;
 }
 
+#[derive(Debug, Clone)]
+pub enum OracleOutcome {
+    Succeeded,
+    Failed(String),
+}
+
 pub trait OracleRunner: Sync {
+    /// Returns `Err` ONLY on fatal runtime/config failure (e.g., missing oracle binary → exit 2).
+    /// Returns `Ok(OracleOutcome::Failed(_))` when the oracle crashed or timed out inside `W'`
+    /// (branch is strictly rejected and never collapsed).
     fn relax(
         &self,
         branch_dir: &Path,
         tracked_files: &[PathBuf],
         intents: &[String],
         tension: &TensionSnapshot,
-    ) -> Result<()>;
+    ) -> Result<OracleOutcome>;
 }
 
 #[derive(Debug, Clone)]
@@ -77,18 +86,41 @@ pub enum RelaxOutcome {
     },
 }
 
-/// Returns `true` if `candidate` modified, created, or deleted any protected file relative to `base`.
+fn collect_gitignore_map(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut map = std::collections::BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(cur) else { return };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == ".rusteron" || name == "target" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if name == ".gitignore"
+                && let Ok(rel) = p.strip_prefix(base)
+                && let Ok(bytes) = fs::read(&p)
+            {
+                out.insert(rel.to_path_buf(), bytes);
+            }
+        }
+    }
+    walk(root, root, &mut map);
+    map
+}
+
+/// Returns `true` if `candidate` modified, created, or deleted `rusteron.toml` or ANY `.gitignore`
+/// (root or nested) relative to `base`.
 fn has_protected_tampering(base: &Path, candidate: &Path) -> bool {
     for rel in PROTECTED_FILES {
-        let base_p = base.join(rel);
-        let cand_p = candidate.join(rel);
-        let base_bytes = fs::read(&base_p).ok();
-        let cand_bytes = fs::read(&cand_p).ok();
+        let base_bytes = fs::read(base.join(rel)).ok();
+        let cand_bytes = fs::read(candidate.join(rel)).ok();
         if base_bytes != cand_bytes {
             return true;
         }
     }
-    false
+    collect_gitignore_map(base) != collect_gitignore_map(candidate)
 }
 
 /// Runs the chained multi-step Lyapunov convergence loop strictly inside CoW superpositions.
@@ -108,6 +140,24 @@ where
     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
 {
     let initial_tension = tension.evaluate(workspace)?;
+    run_relaxation_with_initial(workspace, params, initial_tension, cow, tension, oracle, filter_files)
+}
+
+pub fn run_relaxation_with_initial<C, T, O, F>(
+    workspace: &Path,
+    params: &FieldParams,
+    initial_tension: TensionSnapshot,
+    cow: &C,
+    tension: &T,
+    oracle: &O,
+    filter_files: &F,
+) -> Result<RelaxOutcome>
+where
+    C: SuperpositionFactory,
+    T: TensionEvaluator,
+    O: OracleRunner,
+    F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
+{
     let initial_energy = initial_tension.energy;
 
     // Persistent [[intent]] entries do NOT trigger relaxation at T == 0; only CLI --intent does.
@@ -129,6 +179,7 @@ where
     }
 
     let mut best_handle: Option<C::Handle> = None;
+    let mut best_diff: Option<WorkspaceDiff> = None;
     let mut cur_tension = initial_tension;
     let mut completed_steps = 0usize;
 
@@ -140,14 +191,13 @@ where
 
         let tracked_files: Vec<PathBuf> = filter_files(cur_dir)?.into_iter().collect();
 
-        // Spawn up to `parallel` superposition branches concurrently from `cur_dir`.
         struct BranchEval<H> {
             handle: H,
             tension: TensionSnapshot,
             diff: WorkspaceDiff,
         }
 
-        let results: Vec<Option<BranchEval<C::Handle>>> = std::thread::scope(|s| {
+        let results: Vec<Result<Option<BranchEval<C::Handle>>>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(parallel);
             for b in 1..=parallel {
                 let label = format!("step-{step}-branch-{b}");
@@ -155,18 +205,22 @@ where
                 let intents_ref = &active_intents;
                 let cur_tension_ref = &cur_tension;
 
-                handles.push(s.spawn(move || -> Option<BranchEval<C::Handle>> {
-                    let branch = cow.spawn(cur_dir, &label).ok()?;
-                    // Even if oracle exits non-zero, evaluate the branch only if it didn't tamper;
-                    // a crashing oracle that failed to improve T will fail the Lyapunov gate below.
-                    let _ = oracle.relax(branch.path(), tracked_ref, intents_ref, cur_tension_ref);
-
-                    if has_protected_tampering(workspace, branch.path()) {
-                        return None;
+                handles.push(s.spawn(move || -> Result<Option<BranchEval<C::Handle>>> {
+                    let branch = cow.spawn(cur_dir, &label)?;
+                    match oracle.relax(branch.path(), tracked_ref, intents_ref, cur_tension_ref)? {
+                        OracleOutcome::Succeeded => {}
+                        OracleOutcome::Failed(_) => return Ok(None),
                     }
 
-                    let branch_tension = tension.evaluate(branch.path()).ok()?;
-                    let diff_from_ws = compute_diff(workspace, branch.path(), filter_files).ok()?;
+                    if has_protected_tampering(workspace, branch.path()) {
+                        return Ok(None);
+                    }
+
+                    let branch_tension = tension.evaluate(branch.path())?;
+                    let diff_from_ws = match compute_diff(workspace, branch.path(), filter_files) {
+                        Ok(d) => d,
+                        Err(_) => return Ok(None),
+                    };
 
                     let accepted = if intent_mode_at_zero {
                         branch_tension.energy == 0 && !diff_from_ws.is_empty()
@@ -175,46 +229,50 @@ where
                     };
 
                     if accepted {
-                        Some(BranchEval {
+                        Ok(Some(BranchEval {
                             handle: branch,
                             tension: branch_tension,
                             diff: diff_from_ws,
-                        })
+                        }))
                     } else {
-                        None
+                        Ok(None)
                     }
                 }));
             }
 
             handles
                 .into_iter()
-                .map(|jh| jh.join().ok().flatten())
+                .map(|jh| match jh.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("superposition worker thread panicked")),
+                })
                 .collect()
         });
 
-        // Pick lowest energy; break ties by smallest diff size in changed lines.
-        let winner = results.into_iter().flatten().min_by_key(|ev| {
-            (ev.tension.energy, ev.diff.changed_lines)
-        });
+        let mut valid_branches = Vec::new();
+        for res in results {
+            if let Some(ev) = res? {
+                valid_branches.push(ev);
+            }
+        }
+
+        let winner = valid_branches
+            .into_iter()
+            .min_by_key(|ev| (ev.tension.energy, ev.diff.changed_lines));
 
         match winner {
             Some(win) => {
                 completed_steps = step;
                 cur_tension = win.tension;
-                // Previous best_handle drops here, cleaning up intermediate superposition!
                 best_handle = Some(win.handle);
+                best_diff = Some(win.diff);
 
                 if cur_tension.energy == 0 {
-                    let final_diff = compute_diff(
-                        workspace,
-                        best_handle.as_ref().unwrap().path(),
-                        filter_files,
-                    )?;
                     return Ok(RelaxOutcome::Converged {
                         initial_energy,
                         final_energy: 0,
                         steps: completed_steps,
-                        diff: final_diff,
+                        diff: best_diff.take().unwrap(),
                         strict_decrease: !intent_mode_at_zero,
                     });
                 }
@@ -223,22 +281,11 @@ where
         }
     }
 
-    // Did not reach 0, but may have strictly reduced energy partially.
-    if let Some(ref handle) = best_handle {
-        let partial_diff = compute_diff(workspace, handle.path(), filter_files)?;
-        return Ok(RelaxOutcome::Stalled {
-            initial_energy,
-            best_energy: cur_tension.energy,
-            steps: completed_steps,
-            diff: Some(partial_diff),
-        });
-    }
-
     Ok(RelaxOutcome::Stalled {
         initial_energy,
-        best_energy: initial_energy,
-        steps: 0,
-        diff: None,
+        best_energy: cur_tension.energy,
+        steps: completed_steps,
+        diff: best_diff,
     })
 }
 
@@ -291,9 +338,9 @@ mod tests {
         }
         struct CountingOracle(AtomicUsize);
         impl OracleRunner for CountingOracle {
-            fn relax(&self, _: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+            fn relax(&self, _: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(OracleOutcome::Succeeded)
             }
         }
 
@@ -328,7 +375,7 @@ mod tests {
         }
         struct StepOracle;
         impl OracleRunner for StepOracle {
-            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
                 let cur = fs::read_to_string(dir.join("step.txt"))?;
                 let next = match cur.trim() {
                     "0" => "1\n",
@@ -336,7 +383,7 @@ mod tests {
                     _ => "2\n",
                 };
                 fs::write(dir.join("step.txt"), next)?;
-                Ok(())
+                Ok(OracleOutcome::Succeeded)
             }
         }
 
@@ -376,9 +423,9 @@ mod tests {
         }
         struct TamperOracle;
         impl OracleRunner for TamperOracle {
-            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
                 fs::write(dir.join("rusteron.toml"), "HACKED\n")?;
-                Ok(())
+                Ok(OracleOutcome::Succeeded)
             }
         }
 
@@ -402,14 +449,14 @@ mod tests {
         }
         struct ParOracle(AtomicUsize);
         impl OracleRunner for ParOracle {
-            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst);
                 match n {
                     0 => fs::write(dir.join("a.txt"), "STILL_BROKEN\n")?,
                     1 => fs::write(dir.join("a.txt"), "FIXED\nextra1\nextra2\nextra3\n")?,
                     _ => fs::write(dir.join("a.txt"), "FIXED\n")?,
                 }
-                Ok(())
+                Ok(OracleOutcome::Succeeded)
             }
         }
 
@@ -438,10 +485,10 @@ mod tests {
         }
         struct IntentOracle;
         impl OracleRunner for IntentOracle {
-            fn relax(&self, dir: &Path, _: &[PathBuf], intents: &[String], _: &TensionSnapshot) -> Result<()> {
+            fn relax(&self, dir: &Path, _: &[PathBuf], intents: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
                 assert!(intents.iter().any(|i| i == "add comment"));
                 fs::write(dir.join("a.txt"), "OK\n# comment\n")?;
-                Ok(())
+                Ok(OracleOutcome::Succeeded)
             }
         }
 

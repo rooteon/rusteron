@@ -259,3 +259,66 @@ weight = 10
     assert!(stdout.contains("20 -> 0"), "expected 20 -> 0 summary, got: {stdout}");
     assert_eq!(fs::read_to_string(ws.join("step.txt")).unwrap(), "0\n");
 }
+
+#[test]
+fn proof_crashing_oracle_never_collapses_even_if_it_fixed_file() {
+    let (_tmp, ws, cache) = setup_workspace();
+    write_file(&ws, "value.txt", "BROKEN\n");
+    write_file(
+        &ws,
+        "rusteron.toml",
+        r#"
+[oracle]
+kind = "cmd"
+command = "printf 'OK\n' > value.txt; exit 1"
+timeout_secs = 15
+
+[field]
+max_steps = 1
+parallel = 1
+collapse = "auto"
+
+[[invariant]]
+name = "check-ok"
+kind = "command"
+run = "grep -qx OK value.txt"
+weight = 10
+"#,
+    );
+
+    let out = run_rusteron(&ws, &cache, &["relax", "--collapse", "auto"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(ws.join("value.txt")).unwrap(), "BROKEN\n");
+}
+
+#[test]
+fn proof_rejects_symlink_exfiltration_from_oracle() {
+    let (_tmp, ws, cache) = setup_workspace();
+    write_file(&ws, "value.txt", "BROKEN\n");
+    write_file(
+        &ws,
+        "rusteron.toml",
+        r#"
+[oracle]
+kind = "cmd"
+command = "printf 'OK\n' > value.txt; ln -s /etc/hostname stolen.txt"
+timeout_secs = 15
+
+[field]
+max_steps = 1
+parallel = 1
+collapse = "auto"
+
+[[invariant]]
+name = "check-ok"
+kind = "command"
+run = "grep -qx OK value.txt"
+weight = 10
+"#,
+    );
+
+    let out = run_rusteron(&ws, &cache, &["relax", "--collapse", "auto"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!ws.join("stolen.txt").exists());
+    assert_eq!(fs::read_to_string(ws.join("value.txt")).unwrap(), "BROKEN\n");
+}

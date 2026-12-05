@@ -75,21 +75,48 @@ pub fn compute_diff(
 
         match (in_base, in_cand) {
             (false, true) => {
-                let bytes = fs::read(candidate.join(&rel))
+                let full = candidate.join(&rel);
+                if fs::symlink_metadata(&full)?.file_type().is_symlink() {
+                    bail!(
+                        "rejecting candidate: oracle created symlink `{}`",
+                        rel.display()
+                    );
+                }
+                let bytes = fs::read(&full)
                     .with_context(|| format!("reading added file {}", rel.display()))?;
                 changed_lines += count_changed_lines(&[], &bytes);
                 changes.push(FileChange::Added(rel, bytes));
             }
             (true, false) => {
-                let bytes = fs::read(base.join(&rel))
-                    .with_context(|| format!("reading deleted file {}", rel.display()))?;
+                let full = base.join(&rel);
+                let bytes = if fs::symlink_metadata(&full)?.file_type().is_symlink() {
+                    Vec::new()
+                } else {
+                    fs::read(&full)
+                        .with_context(|| format!("reading deleted file {}", rel.display()))?
+                };
                 changed_lines += count_changed_lines(&bytes, &[]);
                 changes.push(FileChange::Deleted(rel, bytes));
             }
             (true, true) => {
-                let old_bytes = fs::read(base.join(&rel))
+                let base_full = base.join(&rel);
+                let cand_full = candidate.join(&rel);
+                let base_is_link = fs::symlink_metadata(&base_full)?.file_type().is_symlink();
+                let cand_is_link = fs::symlink_metadata(&cand_full)?.file_type().is_symlink();
+                if base_is_link || cand_is_link {
+                    let b_tgt = fs::read_link(&base_full).ok();
+                    let c_tgt = fs::read_link(&cand_full).ok();
+                    if b_tgt != c_tgt {
+                        bail!(
+                            "rejecting candidate: oracle modified symlink `{}`",
+                            rel.display()
+                        );
+                    }
+                    continue;
+                }
+                let old_bytes = fs::read(&base_full)
                     .with_context(|| format!("reading base file {}", rel.display()))?;
-                let new_bytes = fs::read(candidate.join(&rel))
+                let new_bytes = fs::read(&cand_full)
                     .with_context(|| format!("reading candidate file {}", rel.display()))?;
                 if old_bytes != new_bytes {
                     changed_lines += count_changed_lines(&old_bytes, &new_bytes);
@@ -189,8 +216,12 @@ pub fn apply_diff_atomic(
                     ".{file_name}.rusteron-tmp-{}",
                     std::process::id()
                 ));
+                let existing_perms = fs::metadata(&dest).ok().map(|m| m.permissions());
                 fs::write(&tmp_path, bytes)
                     .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
+                if let Some(perms) = existing_perms {
+                    let _ = fs::set_permissions(&tmp_path, perms);
+                }
                 fs::rename(&tmp_path, &dest).with_context(|| {
                     let _ = fs::remove_file(&tmp_path);
                     format!("atomically replacing {}", dest.display())
@@ -198,7 +229,7 @@ pub fn apply_diff_atomic(
             }
             FileChange::Deleted(rel, _) => {
                 let dest = target.join(rel);
-                if dest.exists() {
+                if fs::symlink_metadata(&dest).is_ok() {
                     fs::remove_file(&dest)
                         .with_context(|| format!("removing deleted file {}", dest.display()))?;
                 }

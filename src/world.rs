@@ -12,7 +12,7 @@ pub fn list_tracked_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
-        .git_exclude(true)
+        .git_exclude(false)
         .require_git(false)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();

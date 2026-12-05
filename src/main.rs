@@ -5,7 +5,7 @@ use rusteron::collapse::{
 };
 use rusteron::config::{CONFIG_FILE_NAME, RusteronConfig, generate_starter_config};
 use rusteron::cow::CowSuperpositionFactory;
-use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation};
+use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation_with_initial};
 use rusteron::tension::{CommandTensionEvaluator, evaluate_tension};
 use rusteron::watch::watch_workspace;
 use rusteron::world::{list_tracked_files, merkle_hash};
@@ -147,6 +147,10 @@ fn run_relax_cmd(
 ) -> Result<ExitCode> {
     let cfg = RusteronConfig::load(ws)?;
     let mode = collapse_override.unwrap_or(cfg.field.collapse);
+    let parallel = parallel_override.unwrap_or(cfg.field.parallel);
+    if parallel == 0 || parallel > 4 {
+        bail!("--parallel must be in 1..=4 (got {parallel})");
+    }
     let base_hash = merkle_hash(ws)?;
     let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
 
@@ -155,8 +159,8 @@ fn run_relax_cmd(
         timeout,
     };
 
-    // Fast pre-check: if T_0 == 0 and --intent is passed with --collapse=auto, refuse immediately (exit 2).
-    let initial = evaluate_tension(ws, &cfg.invariant, timeout)?;
+    // Single T_0 evaluation reused directly by run_relaxation_with_initial.
+    let initial = evaluate_tension(ws, &cfg.invariant, timeout)?.into_snapshot();
     if initial.energy == 0 && cli_intent.is_some() {
         validate_collapse_mode(mode, false)?;
     }
@@ -177,12 +181,20 @@ fn run_relax_cmd(
 
     let params = FieldParams {
         max_steps: cfg.field.max_steps,
-        parallel: parallel_override.unwrap_or(cfg.field.parallel),
+        parallel,
         intents: cfg.intent.iter().map(|i| i.description.clone()).collect(),
         cli_intent,
     };
 
-    let outcome = run_relaxation(ws, &params, &cow, &tension_eval, &oracle, &list_tracked_files)?;
+    let outcome = run_relaxation_with_initial(
+        ws,
+        &params,
+        initial,
+        &cow,
+        &tension_eval,
+        &oracle,
+        &list_tracked_files,
+    )?;
 
     match outcome {
         RelaxOutcome::AlreadyEquilibrium { .. } => {

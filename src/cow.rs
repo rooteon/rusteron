@@ -77,7 +77,10 @@ pub fn create_superposition(
     run_id: &str,
     label: &str,
 ) -> Result<SuperpositionGuard> {
-    let runs_root = resolve_cache_root(source);
+    // Canonicalize source so a symlinked workspace root is never cloned as a symlink back to W.
+    let canonical_source = fs::canonicalize(source)
+        .with_context(|| format!("canonicalizing source workspace {}", source.display()))?;
+    let runs_root = resolve_cache_root(&canonical_source);
     let short_hash = &ws_hash[..ws_hash.len().min(12)];
     let branch_dir = runs_root.join(short_hash).join(run_id).join(label);
 
@@ -92,16 +95,15 @@ pub fn create_superposition(
     let status = Command::new("cp")
         .arg("-a")
         .arg("--reflink=auto")
-        .arg(source)
+        .arg(&canonical_source)
         .arg(&branch_dir)
         .status()
         .context("invoking `cp -a --reflink=auto` for CoW superposition")?;
 
     if !status.success() {
-        // Fallback without --reflink=auto for non-GNU cp implementations
         let fallback_status = Command::new("cp")
             .arg("-a")
-            .arg(source)
+            .arg(&canonical_source)
             .arg(&branch_dir)
             .status()
             .context("invoking fallback `cp -a` for superposition")?;

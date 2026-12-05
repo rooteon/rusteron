@@ -116,8 +116,13 @@ impl RusteronConfig {
         if self.field.max_steps == 0 {
             bail!("field.max_steps must be >= 1");
         }
-        if self.field.parallel == 0 || self.field.parallel > 8 {
-            bail!("field.parallel must be in 1..=8");
+        if self.field.parallel == 0 || self.field.parallel > 4 {
+            bail!("field.parallel must be in 1..=4");
+        }
+        for inv in &self.invariant {
+            if inv.kind != "command" {
+                bail!("unsupported invariant kind `{}` (expected \"command\")", inv.kind);
+            }
         }
         match self.oracle.kind.as_str() {
             "agy" => {}
