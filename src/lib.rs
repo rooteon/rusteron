@@ -1,2 +1,4 @@
 //! `rusteron` — Equilibrium Field Kernel.
 //! Constructed in reverse time: from the final equilibrium proof backwards to CLI wiring.
+
+pub mod collapse;
