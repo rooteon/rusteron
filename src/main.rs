@@ -237,12 +237,6 @@ fn run_relax_cmd(
         timeout,
     };
 
-    // Single T_0 evaluation reused directly by run_relaxation_with_initial.
-    let initial = evaluate_tension(ws, &cfg.invariant, timeout)?.into_snapshot();
-    if initial.energy == 0 && cli_intent.is_some() {
-        validate_collapse_mode(mode, false)?;
-    }
-
     let oracle = cfg.build_oracle(oracle_override)?;
     let run_id = format!(
         "run-{}-{}",
@@ -257,11 +251,23 @@ fn run_relax_cmd(
         run_id,
     };
 
+    // Hermetic T_0: even initial tension measurement runs inside a CoW snapshot so `W` is NEVER
+    // mutated by test/build side-effects before Collapse.
+    let initial = {
+        use rusteron::field::SuperpositionFactory;
+        let t0_branch = cow.spawn(ws, "step-0-initial")?;
+        evaluate_tension(t0_branch.path(), &cfg.invariant, timeout)?.into_snapshot()
+    };
+    if initial.energy == 0 && cli_intent.is_some() {
+        validate_collapse_mode(mode, false)?;
+    }
+
     let params = FieldParams {
         max_steps: cfg.field.max_steps,
         parallel,
         intents: cfg.intent.iter().map(|i| i.description.clone()).collect(),
         cli_intent,
+        tunneling: cfg.field.tunneling,
     };
 
     let outcome = run_relaxation_with_initial(

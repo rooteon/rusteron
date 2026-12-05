@@ -42,6 +42,70 @@ impl WorkspaceDiff {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum PatchOp {
+    Write { path: String, content: String },
+    Delete { path: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchPayload {
+    pub ops: Vec<PatchOp>,
+}
+
+/// Validates a relative patch path: rejects absolute paths, `..` traversal, `.git/`,
+/// `rusteron.toml`, and any `.gitignore`.
+pub fn validate_patch_path(rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        bail!("invalid patch path `{rel}`: must be non-empty relative path");
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                bail!("forbidden path traversal in patch path `{rel}`");
+            }
+            std::path::Component::Normal(name) => {
+                let s = name.to_string_lossy();
+                if s == ".git" || s == ".rusteron" || s == ".gitignore" || s == "rusteron.toml" {
+                    bail!("forbidden protected path `{rel}` in patch");
+                }
+            }
+            std::path::Component::CurDir => {}
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Applies a validated pure `PatchPayload` into an isolated superposition directory `W'`.
+pub fn apply_patch_to_dir(dir: &Path, patch: &PatchPayload) -> Result<()> {
+    for op in &patch.ops {
+        match op {
+            PatchOp::Write { path, content } => {
+                let rel = validate_patch_path(path)?;
+                let dest = dir.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dest, content.as_bytes())
+                    .with_context(|| format!("applying patch write to {}", dest.display()))?;
+            }
+            PatchOp::Delete { path } => {
+                let rel = validate_patch_path(path)?;
+                let dest = dir.join(rel);
+                if fs::symlink_metadata(&dest).is_ok() {
+                    fs::remove_file(&dest)
+                        .with_context(|| format!("applying patch delete to {}", dest.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates whether `mode` is permitted for the given convergence result.
 /// `--collapse=auto` is strictly forbidden unless tension strictly decreased.
 pub fn validate_collapse_mode(mode: CollapseMode, strict_decrease: bool) -> Result<()> {

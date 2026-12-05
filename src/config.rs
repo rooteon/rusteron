@@ -1,5 +1,5 @@
 use crate::collapse::CollapseMode;
-use crate::oracle::{AgyOracle, AnyOracle, CmdOracle};
+use crate::oracle::{AgyOracle, AnyOracle, CmdOracle, PatchCmdOracle};
 use crate::tension::InvariantSpec;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,9 @@ pub const CONFIG_FILE_NAME: &str = "rusteron.toml";
 pub struct OracleConfig {
     #[serde(default = "default_oracle_kind")]
     pub kind: String,
+    /// "direct" (mutates W' directly) | "patch" (zero-disk-access oracle emitting JSON Patch)
+    #[serde(default = "default_oracle_mode")]
+    pub mode: String,
     #[serde(default = "default_agy_args")]
     pub args: Vec<String>,
     #[serde(default)]
@@ -25,6 +28,7 @@ impl Default for OracleConfig {
     fn default() -> Self {
         Self {
             kind: default_oracle_kind(),
+            mode: default_oracle_mode(),
             args: default_agy_args(),
             command: String::new(),
             timeout_secs: default_timeout_secs(),
@@ -34,6 +38,10 @@ impl Default for OracleConfig {
 
 fn default_oracle_kind() -> String {
     "agy".to_string()
+}
+
+fn default_oracle_mode() -> String {
+    "direct".to_string()
 }
 
 pub fn default_agy_args() -> Vec<String> {
@@ -56,6 +64,8 @@ pub struct FieldConfig {
     pub parallel: usize,
     #[serde(default = "default_collapse")]
     pub collapse: CollapseMode,
+    #[serde(default)]
+    pub tunneling: bool,
 }
 
 impl Default for FieldConfig {
@@ -64,6 +74,7 @@ impl Default for FieldConfig {
             max_steps: default_max_steps(),
             parallel: default_parallel(),
             collapse: default_collapse(),
+            tunneling: false,
         }
     }
 }
@@ -124,6 +135,10 @@ impl RusteronConfig {
                 bail!("unsupported invariant kind `{}` (expected \"command\")", inv.kind);
             }
         }
+        match self.oracle.mode.as_str() {
+            "direct" | "patch" => {}
+            other => bail!("unknown oracle.mode `{other}` (expected \"direct\" or \"patch\")"),
+        }
         match self.oracle.kind.as_str() {
             "agy" => {}
             "cmd" => {
@@ -149,10 +164,17 @@ impl RusteronConfig {
                 if self.oracle.command.trim().is_empty() {
                     bail!("oracle.command must be set in rusteron.toml to use --oracle cmd");
                 }
-                Ok(AnyOracle::Cmd(CmdOracle {
-                    command: self.oracle.command.clone(),
-                    timeout,
-                }))
+                if self.oracle.mode == "patch" {
+                    Ok(AnyOracle::PatchCmd(PatchCmdOracle {
+                        command: self.oracle.command.clone(),
+                        timeout,
+                    }))
+                } else {
+                    Ok(AnyOracle::Cmd(CmdOracle {
+                        command: self.oracle.command.clone(),
+                        timeout,
+                    }))
+                }
             }
             other => bail!("unknown oracle `{other}` (expected \"agy\" or \"cmd\")"),
         }

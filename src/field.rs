@@ -64,6 +64,9 @@ pub struct FieldParams {
     pub parallel: usize,
     pub intents: Vec<String>,
     pub cli_intent: Option<String>,
+    /// When true, intermediate steps inside `W'` may temporarily increase `T`
+    /// (Quantum Tunneling across refactoring barriers); Collapse STILL strictly requires `T_final < T_initial`.
+    pub tunneling: bool,
 }
 
 #[derive(Debug)]
@@ -178,13 +181,16 @@ where
         active_intents.push(cli.clone());
     }
 
-    let mut best_handle: Option<C::Handle> = None;
-    let mut best_diff: Option<WorkspaceDiff> = None;
+    let mut cur_handle: Option<C::Handle> = None;
     let mut cur_tension = initial_tension;
-    let mut completed_steps = 0usize;
+
+    // Best strictly-improving state (`T < initial_energy`, or valid 0->0 intent) ever reached.
+    let mut best_energy = initial_energy;
+    let mut best_diff: Option<WorkspaceDiff> = None;
+    let mut best_steps = 0usize;
 
     for step in 1..=max_steps {
-        let cur_dir: &Path = best_handle
+        let cur_dir: &Path = cur_handle
             .as_ref()
             .map(|h| h.path())
             .unwrap_or(workspace);
@@ -204,6 +210,7 @@ where
                 let tracked_ref = &tracked_files;
                 let intents_ref = &active_intents;
                 let cur_tension_ref = &cur_tension;
+                let allow_tunnel = params.tunneling && !intent_mode_at_zero;
 
                 handles.push(s.spawn(move || -> Result<Option<BranchEval<C::Handle>>> {
                     let branch = cow.spawn(cur_dir, &label)?;
@@ -216,14 +223,20 @@ where
                         return Ok(None);
                     }
 
-                    let branch_tension = tension.evaluate(branch.path())?;
+                    // Hermetic separation: compute Δ BEFORE Tension runs so any side-effect files
+                    // created by `cargo test`/`build.rs` can NEVER enter Δ or collapse into W!
                     let diff_from_ws = match compute_diff(workspace, branch.path(), filter_files) {
                         Ok(d) => d,
                         Err(_) => return Ok(None),
                     };
 
+                    let branch_tension = tension.evaluate(branch.path())?;
+
                     let accepted = if intent_mode_at_zero {
                         branch_tension.energy == 0 && !diff_from_ws.is_empty()
+                    } else if allow_tunnel {
+                        // Allow tunneling through temporary energy barriers as long as state changed
+                        !diff_from_ws.is_empty()
                     } else {
                         branch_tension.energy < cur_tension_ref.energy
                     };
@@ -262,19 +275,24 @@ where
 
         match winner {
             Some(win) => {
-                completed_steps = step;
                 cur_tension = win.tension;
-                best_handle = Some(win.handle);
-                best_diff = Some(win.diff);
+                cur_handle = Some(win.handle);
 
                 if cur_tension.energy == 0 {
                     return Ok(RelaxOutcome::Converged {
                         initial_energy,
                         final_energy: 0,
-                        steps: completed_steps,
-                        diff: best_diff.take().unwrap(),
+                        steps: step,
+                        diff: win.diff,
                         strict_decrease: !intent_mode_at_zero,
                     });
+                }
+
+                // Record strictly-improving checkpoint for partial collapse if we don't hit 0.
+                if cur_tension.energy < best_energy {
+                    best_energy = cur_tension.energy;
+                    best_diff = Some(win.diff);
+                    best_steps = step;
                 }
             }
             None => break,
@@ -283,8 +301,8 @@ where
 
     Ok(RelaxOutcome::Stalled {
         initial_energy,
-        best_energy: cur_tension.energy,
-        steps: completed_steps,
+        best_energy,
+        steps: best_steps,
         diff: best_diff,
     })
 }
@@ -351,6 +369,7 @@ mod tests {
             parallel: 1,
             intents: vec!["persistent intent".into()],
             cli_intent: None,
+            tunneling: false,
         };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &oracle, &simple_filter).unwrap();
@@ -395,6 +414,7 @@ mod tests {
             parallel: 1,
             intents: vec![],
             cli_intent: None,
+            tunneling: false,
         };
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &StepTension, &StepOracle, &simple_filter).unwrap();
         match outcome {
@@ -431,7 +451,7 @@ mod tests {
 
         let ws = TempDir::new().unwrap();
         fs::write(ws.path().join("rusteron.toml"), "ORIGINAL\n").unwrap();
-        let params = FieldParams { max_steps: 2, parallel: 1, intents: vec![], cli_intent: None };
+        let params = FieldParams { max_steps: 2, parallel: 1, intents: vec![], cli_intent: None, tunneling: false };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &TamperTension, &TamperOracle, &simple_filter).unwrap();
         assert!(matches!(outcome, RelaxOutcome::Stalled { best_energy: 10, diff: None, .. }));
@@ -462,7 +482,7 @@ mod tests {
 
         let ws = TempDir::new().unwrap();
         fs::write(ws.path().join("a.txt"), "BROKEN\n").unwrap();
-        let params = FieldParams { max_steps: 1, parallel: 3, intents: vec![], cli_intent: None };
+        let params = FieldParams { max_steps: 1, parallel: 3, intents: vec![], cli_intent: None, tunneling: false };
         let oracle = ParOracle(AtomicUsize::new(0));
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ParTension, &oracle, &simple_filter).unwrap();
@@ -499,6 +519,7 @@ mod tests {
             parallel: 1,
             intents: vec![],
             cli_intent: Some("add comment".into()),
+            tunneling: false,
         };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &IntentOracle, &simple_filter).unwrap();

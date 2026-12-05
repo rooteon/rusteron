@@ -1,21 +1,75 @@
+use crate::collapse::{PatchPayload, apply_patch_to_dir};
 use crate::field::{FailingInvariant, OracleOutcome, OracleRunner, TensionSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_PROJECTION_FILES: usize = 200;
 pub const MAX_TAIL_BYTES: usize = 4096;
+pub const MAX_PATCH_CONTEXT_BYTES: usize = 128 * 1024;
+pub const MAX_PATCH_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    pub path: String,
+    pub content: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Projection {
     pub workspace_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_snapshots: Vec<FileSnapshot>,
     pub intents: Vec<String>,
     pub failing_invariants: Vec<FailingInvariant>,
     pub energy: u64,
+}
+
+/// Redacts common secret/token/key patterns so sensitive values never leave the machine in a Projection.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let upper = line.to_ascii_uppercase();
+        let has_kv_secret = [
+            "API_KEY=",
+            "SECRET=",
+            "TOKEN=",
+            "PASSWORD=",
+            "PRIVATE_KEY=",
+            "ACCESS_KEY=",
+        ]
+        .iter()
+        .any(|k| upper.contains(k));
+
+        let has_token_prefix = ["sk-", "gho_", "ghp_", "ghs_", "AKIA", "AIza"]
+            .iter()
+            .any(|p| line.contains(p));
+
+        if has_kv_secret
+            && let Some(eq_idx) = line.find('=')
+        {
+            out.push_str(&line[..=eq_idx]);
+            out.push_str("[REDACTED]");
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if has_token_prefix {
+            out.push_str("[REDACTED_SECRET_LINE]");
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub fn truncate_tail(s: &str, max_bytes: usize) -> String {
@@ -55,10 +109,43 @@ pub fn build_projection(
 
     Projection {
         workspace_files,
+        file_snapshots: Vec::new(),
         intents: intents.to_vec(),
         failing_invariants,
         energy: tension.energy,
     }
+}
+
+pub fn build_patch_projection(
+    branch_dir: &Path,
+    files: &[PathBuf],
+    intents: &[String],
+    tension: &TensionSnapshot,
+) -> Projection {
+    let mut proj = build_projection(files, intents, tension);
+    let mut used = 0usize;
+    for rel in files.iter().take(MAX_PROJECTION_FILES) {
+        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "rusteron.toml" || name == ".gitignore" || name.starts_with(".env") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(branch_dir.join(rel)) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let redacted = redact_secrets(text);
+        if used + redacted.len() > MAX_PATCH_CONTEXT_BYTES {
+            break;
+        }
+        used += redacted.len();
+        proj.file_snapshots.push(FileSnapshot {
+            path: rel.to_string_lossy().into_owned(),
+            content: redacted,
+        });
+    }
+    proj
 }
 
 pub fn render_prompt(proj: &Projection) -> String {
@@ -234,8 +321,101 @@ impl OracleRunner for AgyOracle {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PatchCmdOracle {
+    pub command: String,
+    pub timeout: Duration,
+}
+
+impl OracleRunner for PatchCmdOracle {
+    fn relax(
+        &self,
+        branch_dir: &Path,
+        tracked_files: &[PathBuf],
+        intents: &[String],
+        tension: &TensionSnapshot,
+    ) -> Result<OracleOutcome> {
+        let proj = build_patch_projection(branch_dir, tracked_files, intents, tension);
+        let payload = serde_json::to_vec(&proj)?;
+
+        // Zero-disk-access isolation: run Patch Oracle inside a completely empty temporary directory.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let empty_dir = std::env::temp_dir().join(format!(
+            "rusteron-patch-oracle-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&empty_dir)?;
+        struct EmptyDirGuard(PathBuf);
+        impl Drop for EmptyDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = EmptyDirGuard(empty_dir.clone());
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&self.command)
+            .current_dir(&empty_dir)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawning patch oracle `{}`", self.command))?;
+
+        let stdin_writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            })
+        });
+
+        let stdout_reader = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut limited = stdout.take(MAX_PATCH_STDOUT_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let wait_res = wait_with_timeout(&mut child, self.timeout);
+        if let Some(h) = stdin_writer {
+            let _ = h.join();
+        }
+        let stdout_bytes = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        match wait_res {
+            Ok(status) if status.success() => {
+                let patch: PatchPayload = match serde_json::from_slice(&stdout_bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(OracleOutcome::Failed(format!(
+                            "invalid patch JSON from oracle: {e}"
+                        )));
+                    }
+                };
+                match apply_patch_to_dir(branch_dir, &patch) {
+                    Ok(()) => Ok(OracleOutcome::Succeeded),
+                    Err(e) => Ok(OracleOutcome::Failed(format!("rejected patch: {e}"))),
+                }
+            }
+            Ok(status) => Ok(OracleOutcome::Failed(format!(
+                "patch oracle exited with status {status}"
+            ))),
+            Err(e) => Ok(OracleOutcome::Failed(e.to_string())),
+        }
+    }
+}
+
 pub enum AnyOracle {
     Cmd(CmdOracle),
+    PatchCmd(PatchCmdOracle),
     Agy(AgyOracle),
 }
 
@@ -249,6 +429,7 @@ impl OracleRunner for AnyOracle {
     ) -> Result<OracleOutcome> {
         match self {
             AnyOracle::Cmd(c) => c.relax(branch_dir, tracked_files, intents, tension),
+            AnyOracle::PatchCmd(p) => p.relax(branch_dir, tracked_files, intents, tension),
             AnyOracle::Agy(a) => a.relax(branch_dir, tracked_files, intents, tension),
         }
     }
