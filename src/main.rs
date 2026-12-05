@@ -9,9 +9,10 @@ use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation_with_initial};
 use rusteron::tension::{CommandTensionEvaluator, evaluate_tension};
 use rusteron::watch::watch_workspace;
 use rusteron::world::{list_tracked_files, merkle_hash};
+use serde::Deserialize;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +66,21 @@ enum Commands {
         #[arg(long, value_enum)]
         collapse: Option<CliCollapse>,
     },
+    /// Antigravity Stop-hook receptor: silent when T==0 or no rusteron.toml, blocks stop when T>0
+    HookStop,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StopHookInput {
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    workspace_paths: Vec<PathBuf>,
+    #[serde(default)]
+    termination_reason: String,
+    #[serde(default)]
+    continuation_active: bool,
 }
 
 fn main() -> ExitCode {
@@ -135,7 +151,69 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             })?;
             Ok(ExitCode::from(0))
         }
+        Commands::HookStop => run_hook_stop(),
     }
+}
+
+fn run_hook_stop() -> Result<ExitCode> {
+    let mut raw = String::new();
+    let _ = io::stdin().read_to_string(&mut raw);
+    let input: StopHookInput = serde_json::from_str(&raw).unwrap_or_default();
+
+    // Never loop on forced continuations or override user cancel / errors.
+    if input.continuation_active || input.termination_reason != "NO_TOOL_CALL" {
+        println!("{{}}");
+        return Ok(ExitCode::from(0));
+    }
+
+    let candidate_ws = input
+        .cwd
+        .filter(|p| p.join(CONFIG_FILE_NAME).exists())
+        .or_else(|| {
+            input
+                .workspace_paths
+                .into_iter()
+                .find(|p| p.join(CONFIG_FILE_NAME).exists())
+        });
+
+    let Some(ws) = candidate_ws else {
+        println!("{{}}");
+        return Ok(ExitCode::from(0));
+    };
+
+    let Ok(cfg) = RusteronConfig::load(&ws) else {
+        println!("{{}}");
+        return Ok(ExitCode::from(0));
+    };
+
+    let timeout = Duration::from_secs(cfg.oracle.timeout_secs.clamp(1, 25));
+    let Ok(report) = evaluate_tension(&ws, &cfg.invariant, timeout) else {
+        println!("{{}}");
+        return Ok(ExitCode::from(0));
+    };
+
+    if report.energy == 0 {
+        println!("{{}}");
+    } else {
+        let failed_names: Vec<String> = report
+            .results
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| format!("{} (weight={})", r.name, r.weight))
+            .collect();
+        let reason = format!(
+            "Equilibrium gate (rusteron): T={} — failing invariants: {}. Fix these before stopping.",
+            report.energy,
+            failed_names.join(", ")
+        );
+        let out = serde_json::json!({
+            "decision": "continue",
+            "reason": reason
+        });
+        println!("{out}");
+    }
+
+    Ok(ExitCode::from(0))
 }
 
 fn run_relax_cmd(
