@@ -1,0 +1,468 @@
+use crate::collapse::{WorkspaceDiff, compute_diff};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Files inside `W` that an oracle is strictly forbidden from modifying or deleting inside `W'`.
+pub const PROTECTED_FILES: &[&str] = &["rusteron.toml", ".gitignore"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailingInvariant {
+    pub name: String,
+    pub run: String,
+    pub weight: u64,
+    pub exit_code: Option<i32>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TensionSnapshot {
+    pub energy: u64,
+    pub failing: Vec<FailingInvariant>,
+}
+
+/// Owned handle to an isolated CoW superposition directory (`W'`).
+/// Implementations MUST remove the ephemeral directory when dropped.
+pub trait SuperpositionHandle: Send {
+    fn path(&self) -> &Path;
+}
+
+pub trait SuperpositionFactory: Sync {
+    type Handle: SuperpositionHandle;
+    fn spawn(&self, source: &Path, label: &str) -> Result<Self::Handle>;
+}
+
+pub trait TensionEvaluator: Sync {
+    fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot>;
+}
+
+pub trait OracleRunner: Sync {
+    fn relax(
+        &self,
+        branch_dir: &Path,
+        tracked_files: &[PathBuf],
+        intents: &[String],
+        tension: &TensionSnapshot,
+    ) -> Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldParams {
+    pub max_steps: usize,
+    pub parallel: usize,
+    pub intents: Vec<String>,
+    pub cli_intent: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum RelaxOutcome {
+    AlreadyEquilibrium {
+        energy: u64,
+    },
+    Converged {
+        initial_energy: u64,
+        final_energy: u64,
+        steps: usize,
+        diff: WorkspaceDiff,
+        strict_decrease: bool,
+    },
+    Stalled {
+        initial_energy: u64,
+        best_energy: u64,
+        steps: usize,
+        diff: Option<WorkspaceDiff>,
+    },
+}
+
+/// Returns `true` if `candidate` modified, created, or deleted any protected file relative to `base`.
+fn has_protected_tampering(base: &Path, candidate: &Path) -> bool {
+    for rel in PROTECTED_FILES {
+        let base_p = base.join(rel);
+        let cand_p = candidate.join(rel);
+        let base_bytes = fs::read(&base_p).ok();
+        let cand_bytes = fs::read(&cand_p).ok();
+        if base_bytes != cand_bytes {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs the chained multi-step Lyapunov convergence loop strictly inside CoW superpositions.
+/// `workspace` (`W`) is NEVER mutated by this function.
+pub fn run_relaxation<C, T, O, F>(
+    workspace: &Path,
+    params: &FieldParams,
+    cow: &C,
+    tension: &T,
+    oracle: &O,
+    filter_files: &F,
+) -> Result<RelaxOutcome>
+where
+    C: SuperpositionFactory,
+    T: TensionEvaluator,
+    O: OracleRunner,
+    F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
+{
+    let initial_tension = tension.evaluate(workspace)?;
+    let initial_energy = initial_tension.energy;
+
+    // Persistent [[intent]] entries do NOT trigger relaxation at T == 0; only CLI --intent does.
+    if initial_energy == 0 && params.cli_intent.is_none() {
+        return Ok(RelaxOutcome::AlreadyEquilibrium { energy: 0 });
+    }
+
+    let intent_mode_at_zero = initial_energy == 0 && params.cli_intent.is_some();
+    let max_steps = if intent_mode_at_zero {
+        1
+    } else {
+        params.max_steps.max(1)
+    };
+    let parallel = params.parallel.max(1);
+
+    let mut active_intents = params.intents.clone();
+    if let Some(ref cli) = params.cli_intent {
+        active_intents.push(cli.clone());
+    }
+
+    let mut best_handle: Option<C::Handle> = None;
+    let mut cur_tension = initial_tension;
+    let mut completed_steps = 0usize;
+
+    for step in 1..=max_steps {
+        let cur_dir: &Path = best_handle
+            .as_ref()
+            .map(|h| h.path())
+            .unwrap_or(workspace);
+
+        let tracked_files: Vec<PathBuf> = filter_files(cur_dir)?.into_iter().collect();
+
+        // Spawn up to `parallel` superposition branches concurrently from `cur_dir`.
+        struct BranchEval<H> {
+            handle: H,
+            tension: TensionSnapshot,
+            diff: WorkspaceDiff,
+        }
+
+        let results: Vec<Option<BranchEval<C::Handle>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(parallel);
+            for b in 1..=parallel {
+                let label = format!("step-{step}-branch-{b}");
+                let tracked_ref = &tracked_files;
+                let intents_ref = &active_intents;
+                let cur_tension_ref = &cur_tension;
+
+                handles.push(s.spawn(move || -> Option<BranchEval<C::Handle>> {
+                    let branch = cow.spawn(cur_dir, &label).ok()?;
+                    // Even if oracle exits non-zero, evaluate the branch only if it didn't tamper;
+                    // a crashing oracle that failed to improve T will fail the Lyapunov gate below.
+                    let _ = oracle.relax(branch.path(), tracked_ref, intents_ref, cur_tension_ref);
+
+                    if has_protected_tampering(workspace, branch.path()) {
+                        return None;
+                    }
+
+                    let branch_tension = tension.evaluate(branch.path()).ok()?;
+                    let diff_from_ws = compute_diff(workspace, branch.path(), filter_files).ok()?;
+
+                    let accepted = if intent_mode_at_zero {
+                        branch_tension.energy == 0 && !diff_from_ws.is_empty()
+                    } else {
+                        branch_tension.energy < cur_tension_ref.energy
+                    };
+
+                    if accepted {
+                        Some(BranchEval {
+                            handle: branch,
+                            tension: branch_tension,
+                            diff: diff_from_ws,
+                        })
+                    } else {
+                        None
+                    }
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|jh| jh.join().ok().flatten())
+                .collect()
+        });
+
+        // Pick lowest energy; break ties by smallest diff size in changed lines.
+        let winner = results.into_iter().flatten().min_by_key(|ev| {
+            (ev.tension.energy, ev.diff.changed_lines)
+        });
+
+        match winner {
+            Some(win) => {
+                completed_steps = step;
+                cur_tension = win.tension;
+                // Previous best_handle drops here, cleaning up intermediate superposition!
+                best_handle = Some(win.handle);
+
+                if cur_tension.energy == 0 {
+                    let final_diff = compute_diff(
+                        workspace,
+                        best_handle.as_ref().unwrap().path(),
+                        filter_files,
+                    )?;
+                    return Ok(RelaxOutcome::Converged {
+                        initial_energy,
+                        final_energy: 0,
+                        steps: completed_steps,
+                        diff: final_diff,
+                        strict_decrease: !intent_mode_at_zero,
+                    });
+                }
+            }
+            None => break,
+        }
+    }
+
+    // Did not reach 0, but may have strictly reduced energy partially.
+    if let Some(ref handle) = best_handle {
+        let partial_diff = compute_diff(workspace, handle.path(), filter_files)?;
+        return Ok(RelaxOutcome::Stalled {
+            initial_energy,
+            best_energy: cur_tension.energy,
+            steps: completed_steps,
+            diff: Some(partial_diff),
+        });
+    }
+
+    Ok(RelaxOutcome::Stalled {
+        initial_energy,
+        best_energy: initial_energy,
+        steps: 0,
+        diff: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct MockHandle(TempDir);
+    impl SuperpositionHandle for MockHandle {
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    struct MockCow;
+    impl SuperpositionFactory for MockCow {
+        type Handle = MockHandle;
+        fn spawn(&self, source: &Path, _label: &str) -> Result<Self::Handle> {
+            let td = TempDir::new()?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                if entry.path().is_file() {
+                    fs::copy(entry.path(), td.path().join(entry.file_name()))?;
+                }
+            }
+            Ok(MockHandle(td))
+        }
+    }
+
+    fn simple_filter(root: &Path) -> Result<BTreeSet<PathBuf>> {
+        let mut set = BTreeSet::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.path().is_file() {
+                set.insert(PathBuf::from(entry.file_name()));
+            }
+        }
+        Ok(set)
+    }
+
+    #[test]
+    fn test_already_equilibrium_exits_without_calling_oracle() {
+        struct ZeroTension;
+        impl TensionEvaluator for ZeroTension {
+            fn evaluate(&self, _: &Path) -> Result<TensionSnapshot> {
+                Ok(TensionSnapshot { energy: 0, failing: vec![] })
+            }
+        }
+        struct CountingOracle(AtomicUsize);
+        impl OracleRunner for CountingOracle {
+            fn relax(&self, _: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        let oracle = CountingOracle(AtomicUsize::new(0));
+        let params = FieldParams {
+            max_steps: 3,
+            parallel: 1,
+            intents: vec!["persistent intent".into()],
+            cli_intent: None,
+        };
+
+        let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &oracle, &simple_filter).unwrap();
+        assert!(matches!(outcome, RelaxOutcome::AlreadyEquilibrium { energy: 0 }));
+        assert_eq!(oracle.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_chains_multi_step_and_stops_at_zero() {
+        struct StepTension;
+        impl TensionEvaluator for StepTension {
+            fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
+                let val = fs::read_to_string(dir.join("step.txt")).unwrap_or_default();
+                let energy = match val.trim() {
+                    "0" => 20,
+                    "1" => 10,
+                    "2" => 0,
+                    _ => 30,
+                };
+                Ok(TensionSnapshot { energy, failing: vec![] })
+            }
+        }
+        struct StepOracle;
+        impl OracleRunner for StepOracle {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+                let cur = fs::read_to_string(dir.join("step.txt"))?;
+                let next = match cur.trim() {
+                    "0" => "1\n",
+                    "1" => "2\n",
+                    _ => "2\n",
+                };
+                fs::write(dir.join("step.txt"), next)?;
+                Ok(())
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        fs::write(ws.path().join("step.txt"), "0\n").unwrap();
+
+        let params = FieldParams {
+            max_steps: 4,
+            parallel: 1,
+            intents: vec![],
+            cli_intent: None,
+        };
+        let outcome = run_relaxation(ws.path(), &params, &MockCow, &StepTension, &StepOracle, &simple_filter).unwrap();
+        match outcome {
+            RelaxOutcome::Converged { initial_energy, final_energy, steps, strict_decrease, diff } => {
+                assert_eq!(initial_energy, 20);
+                assert_eq!(final_energy, 0);
+                assert_eq!(steps, 2);
+                assert!(strict_decrease);
+                assert!(!diff.is_empty());
+            }
+            other => panic!("expected Converged, got {other:?}"),
+        }
+        // Live workspace must remain untouched
+        assert_eq!(fs::read_to_string(ws.path().join("step.txt")).unwrap(), "0\n");
+    }
+
+    #[test]
+    fn test_rejects_tampered_rusteron_toml_and_gitignore() {
+        struct TamperTension;
+        impl TensionEvaluator for TamperTension {
+            fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
+                let toml = fs::read_to_string(dir.join("rusteron.toml")).unwrap_or_default();
+                let energy = if toml.contains("HACKED") { 0 } else { 10 };
+                Ok(TensionSnapshot { energy, failing: vec![] })
+            }
+        }
+        struct TamperOracle;
+        impl OracleRunner for TamperOracle {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+                fs::write(dir.join("rusteron.toml"), "HACKED\n")?;
+                Ok(())
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        fs::write(ws.path().join("rusteron.toml"), "ORIGINAL\n").unwrap();
+        let params = FieldParams { max_steps: 2, parallel: 1, intents: vec![], cli_intent: None };
+
+        let outcome = run_relaxation(ws.path(), &params, &MockCow, &TamperTension, &TamperOracle, &simple_filter).unwrap();
+        assert!(matches!(outcome, RelaxOutcome::Stalled { best_energy: 10, diff: None, .. }));
+    }
+
+    #[test]
+    fn test_parallel_picks_lowest_energy_then_smallest_diff() {
+        struct ParTension;
+        impl TensionEvaluator for ParTension {
+            fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
+                let txt = fs::read_to_string(dir.join("a.txt")).unwrap_or_default();
+                let energy = if txt.contains("FIXED") { 0 } else { 10 };
+                Ok(TensionSnapshot { energy, failing: vec![] })
+            }
+        }
+        struct ParOracle(AtomicUsize);
+        impl OracleRunner for ParOracle {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<()> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => fs::write(dir.join("a.txt"), "STILL_BROKEN\n")?,
+                    1 => fs::write(dir.join("a.txt"), "FIXED\nextra1\nextra2\nextra3\n")?,
+                    _ => fs::write(dir.join("a.txt"), "FIXED\n")?,
+                }
+                Ok(())
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        fs::write(ws.path().join("a.txt"), "BROKEN\n").unwrap();
+        let params = FieldParams { max_steps: 1, parallel: 3, intents: vec![], cli_intent: None };
+        let oracle = ParOracle(AtomicUsize::new(0));
+
+        let outcome = run_relaxation(ws.path(), &params, &MockCow, &ParTension, &oracle, &simple_filter).unwrap();
+        match outcome {
+            RelaxOutcome::Converged { diff, .. } => {
+                // Should pick the smaller diff ("FIXED\n", 2 changed lines: -BROKEN +FIXED)
+                assert_eq!(diff.changed_lines, 2);
+            }
+            other => panic!("expected Converged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cli_intent_at_zero_runs_exactly_one_step_with_strict_decrease_false() {
+        struct ZeroTension;
+        impl TensionEvaluator for ZeroTension {
+            fn evaluate(&self, _: &Path) -> Result<TensionSnapshot> {
+                Ok(TensionSnapshot { energy: 0, failing: vec![] })
+            }
+        }
+        struct IntentOracle;
+        impl OracleRunner for IntentOracle {
+            fn relax(&self, dir: &Path, _: &[PathBuf], intents: &[String], _: &TensionSnapshot) -> Result<()> {
+                assert!(intents.iter().any(|i| i == "add comment"));
+                fs::write(dir.join("a.txt"), "OK\n# comment\n")?;
+                Ok(())
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        fs::write(ws.path().join("a.txt"), "OK\n").unwrap();
+        let params = FieldParams {
+            max_steps: 5,
+            parallel: 1,
+            intents: vec![],
+            cli_intent: Some("add comment".into()),
+        };
+
+        let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &IntentOracle, &simple_filter).unwrap();
+        match outcome {
+            RelaxOutcome::Converged { steps, strict_decrease, final_energy, diff, .. } => {
+                assert_eq!(steps, 1);
+                assert!(!strict_decrease);
+                assert_eq!(final_energy, 0);
+                assert!(!diff.is_empty());
+            }
+            other => panic!("expected Converged, got {other:?}"),
+        }
+    }
+}
