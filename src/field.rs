@@ -96,10 +96,16 @@ fn collect_gitignore_map(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec
         for entry in entries.flatten() {
             let p = entry.path();
             let name = entry.file_name();
-            if name == ".git" || name == ".rusteron" || name == "target" {
+            if name == ".git" || name == ".rusteron" {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk(base, &p, out);
             } else if name == ".gitignore"
                 && let Ok(rel) = p.strip_prefix(base)
@@ -113,12 +119,18 @@ fn collect_gitignore_map(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec
     map
 }
 
-/// Returns `true` if `candidate` modified, created, or deleted `rusteron.toml` or ANY `.gitignore`
-/// (root or nested) relative to `base`.
+/// Returns `true` if `candidate` modified, created, deleted, or symlink-replaced `rusteron.toml`
+/// or ANY `.gitignore` (root or nested) relative to `base`.
 fn has_protected_tampering(base: &Path, candidate: &Path) -> bool {
     for rel in PROTECTED_FILES {
+        let cand_p = candidate.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&cand_p)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
         let base_bytes = fs::read(base.join(rel)).ok();
-        let cand_bytes = fs::read(candidate.join(rel)).ok();
+        let cand_bytes = fs::read(&cand_p).ok();
         if base_bytes != cand_bytes {
             return true;
         }
@@ -162,6 +174,13 @@ where
     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
 {
     let initial_energy = initial_tension.energy;
+    // De Morgan Pareto invariant: Passed(W) ⊆ Passed(W') <=> Failing(W') ⊆ Failing(W).
+    // Keyed by (name, run) so library callers cannot alias distinct invariants by name alone.
+    let initial_failing: BTreeSet<(String, String)> = initial_tension
+        .failing
+        .iter()
+        .map(|f| (f.name.clone(), f.run.clone()))
+        .collect();
 
     // Persistent [[intent]] entries do NOT trigger relaxation at T == 0; only CLI --intent does.
     if initial_energy == 0 && params.cli_intent.is_none() {
@@ -201,6 +220,7 @@ where
             handle: H,
             tension: TensionSnapshot,
             diff: WorkspaceDiff,
+            has_regression: bool,
         }
 
         let results: Vec<Result<Option<BranchEval<C::Handle>>>> = std::thread::scope(|s| {
@@ -210,6 +230,7 @@ where
                 let tracked_ref = &tracked_files;
                 let intents_ref = &active_intents;
                 let cur_tension_ref = &cur_tension;
+                let initial_failing_ref = &initial_failing;
                 let allow_tunnel = params.tunneling && !intent_mode_at_zero;
 
                 handles.push(s.spawn(move || -> Result<Option<BranchEval<C::Handle>>> {
@@ -231,14 +252,21 @@ where
                     };
 
                     let branch_tension = tension.evaluate(branch.path())?;
+                    let has_regression = branch_tension
+                        .failing
+                        .iter()
+                        .any(|f| !initial_failing_ref.contains(&(f.name.clone(), f.run.clone())));
 
                     let accepted = if intent_mode_at_zero {
-                        branch_tension.energy == 0 && !diff_from_ws.is_empty()
+                        branch_tension.energy == 0
+                            && branch_tension.failing.is_empty()
+                            && !has_regression
+                            && !diff_from_ws.is_empty()
                     } else if allow_tunnel {
                         // Allow tunneling through temporary energy barriers as long as state changed
                         !diff_from_ws.is_empty()
                     } else {
-                        branch_tension.energy < cur_tension_ref.energy
+                        branch_tension.energy < cur_tension_ref.energy && !has_regression
                     };
 
                     if accepted {
@@ -246,6 +274,7 @@ where
                             handle: branch,
                             tension: branch_tension,
                             diff: diff_from_ws,
+                            has_regression,
                         }))
                     } else {
                         Ok(None)
@@ -269,16 +298,30 @@ where
             }
         }
 
-        let winner = valid_branches
-            .into_iter()
-            .min_by_key(|ev| (ev.tension.energy, ev.diff.changed_lines));
+        // Before dropping non-winning parallel branches, preserve the best zero-regression
+        // partial improvement across ALL branches so a tunneling regressed branch cannot hide it.
+        for ev in &valid_branches {
+            if !ev.has_regression && ev.tension.energy < best_energy {
+                best_energy = ev.tension.energy;
+                best_diff = Some(ev.diff.clone());
+                best_steps = step;
+            }
+        }
+
+        let winner = valid_branches.into_iter().min_by_key(|ev| {
+            (
+                ev.tension.energy,
+                ev.has_regression,
+                ev.diff.changed_lines,
+            )
+        });
 
         match winner {
             Some(win) => {
                 cur_tension = win.tension;
                 cur_handle = Some(win.handle);
 
-                if cur_tension.energy == 0 {
+                if cur_tension.energy == 0 && cur_tension.failing.is_empty() && !win.has_regression {
                     return Ok(RelaxOutcome::Converged {
                         initial_energy,
                         final_energy: 0,
@@ -286,13 +329,6 @@ where
                         diff: win.diff,
                         strict_decrease: !intent_mode_at_zero,
                     });
-                }
-
-                // Record strictly-improving checkpoint for partial collapse if we don't hit 0.
-                if cur_tension.energy < best_energy {
-                    best_energy = cur_tension.energy;
-                    best_diff = Some(win.diff);
-                    best_steps = step;
                 }
             }
             None => break,

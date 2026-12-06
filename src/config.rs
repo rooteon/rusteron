@@ -132,9 +132,22 @@ impl RusteronConfig {
         if self.field.parallel == 0 || self.field.parallel > 4 {
             bail!("field.parallel must be in 1..=4");
         }
+        let mut seen_names = std::collections::BTreeSet::new();
         for inv in &self.invariant {
+            if inv.name.trim().is_empty() {
+                bail!("invariant name must be non-empty");
+            }
+            if !seen_names.insert(inv.name.as_str()) {
+                bail!("duplicate invariant name `{}` in rusteron.toml", inv.name);
+            }
+            if inv.weight == 0 {
+                bail!("invariant `{}` weight must be >= 1", inv.name);
+            }
             if inv.kind != "command" {
-                bail!("unsupported invariant kind `{}` (expected \"command\")", inv.kind);
+                bail!(
+                    "unsupported invariant kind `{}` (expected \"command\")",
+                    inv.kind
+                );
             }
         }
         match self.oracle.mode.as_str() {

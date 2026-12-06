@@ -98,38 +98,54 @@ fn read_bounded_tail<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 pub fn apply_landlock_write_gate(writable_dir: &Path) -> std::io::Result<()> {
     use landlock::{
-        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetStatus,
     };
 
-    let abi = ABI::V5;
+    // Hard-require ABI V3 (WriteFile + Make/Remove + Refer + Truncate) so truncate(2) outside W'
+    // can never be silently dropped via BestEffort on older kernels.
+    let abi = ABI::V3;
     let ro = AccessFs::from_read(abi);
     let rw = AccessFs::from_all(abi);
 
     let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(rw)
         .map_err(std::io::Error::other)?
         .create()
         .map_err(std::io::Error::other)?;
 
-    if let Ok(root_fd) = PathFd::new("/") {
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(root_fd, ro))
-            .map_err(std::io::Error::other)?;
+    let root_fd = PathFd::new("/").map_err(std::io::Error::other)?;
+    ruleset = ruleset
+        .add_rule(PathBeneath::new(root_fd, ro))
+        .map_err(std::io::Error::other)?;
+
+    let dev_null_meta = fs::symlink_metadata("/dev/null")?;
+    if dev_null_meta.file_type().is_symlink() {
+        return Err(std::io::Error::other(
+            "/dev/null is unexpectedly a symlink; refusing sandbox setup",
+        ));
     }
-    if let Ok(dev_null) = PathFd::new("/dev/null") {
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(
-                dev_null,
-                AccessFs::WriteFile | AccessFs::ReadFile,
-            ))
-            .map_err(std::io::Error::other)?;
-    }
+    let dev_null = PathFd::new("/dev/null").map_err(std::io::Error::other)?;
+    ruleset = ruleset
+        .add_rule(PathBeneath::new(
+            dev_null,
+            AccessFs::WriteFile | AccessFs::ReadFile,
+        ))
+        .map_err(std::io::Error::other)?;
+
     let w_fd = PathFd::new(writable_dir).map_err(std::io::Error::other)?;
     ruleset = ruleset
         .add_rule(PathBeneath::new(w_fd, rw))
         .map_err(std::io::Error::other)?;
 
-    ruleset.restrict_self().map_err(std::io::Error::other)?;
+    let status = ruleset.restrict_self().map_err(std::io::Error::other)?;
+    if !matches!(status.ruleset, RulesetStatus::FullyEnforced) {
+        return Err(std::io::Error::other(format!(
+            "Landlock sandbox requested (`sandbox = true`), but kernel returned {:?}",
+            status.ruleset
+        )));
+    }
     Ok(())
 }
 
@@ -147,6 +163,13 @@ pub fn evaluate_tension_isolated(
     timeout: Duration,
     isolation: &TensionIsolation,
 ) -> Result<TensionReport> {
+    #[cfg(not(target_os = "linux"))]
+    if isolation.offline || isolation.sandbox {
+        anyhow::bail!(
+            "tension isolation (`offline`/`sandbox`) requires Linux; refusing to fail open on this OS"
+        );
+    }
+
     let mut energy = 0u64;
     let mut results = Vec::with_capacity(invariants.len());
 
@@ -161,16 +184,40 @@ pub fn evaluate_tension_isolated(
 
     let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
+    // Empirical preflight proof when both `offline` and `sandbox` are requested:
+    // verify `unshare -rn` + Landlock `FullyEnforced` actually succeed BEFORE running invariants,
+    // so sandbox setup failure is a hard Err (exit 2) rather than a test failure (`energy += w`).
+    #[cfg(target_os = "linux")]
+    if isolation.offline && isolation.sandbox {
+        let exe = std::env::current_exe().context("resolving current rusteron executable")?;
+        let preflight = Command::new("unshare")
+            .arg("-rn")
+            .arg(&exe)
+            .arg("sandbox-exec")
+            .arg("--")
+            .arg(&canonical_dir)
+            .arg("true")
+            .stdin(Stdio::null())
+            .output()
+            .context("running offline+Landlock preflight probe")?;
+        if !preflight.status.success() {
+            anyhow::bail!(
+                "offline+Landlock sandbox preflight failed (exit {:?}): {}",
+                preflight.status.code(),
+                String::from_utf8_lossy(&preflight.stderr).trim()
+            );
+        }
+    }
+
     for inv in invariants {
         let start = Instant::now();
         let mut cmd = if isolation.offline && isolation.sandbox && cfg!(target_os = "linux") {
-            // Order matters in Linux kernel: `unshare -rn` must map uid/gid BEFORE Landlock locks
-            // down writes; our hidden `sandbox-exec` subcommand then applies Landlock and execs `sh`.
             let exe = std::env::current_exe().context("resolving current rusteron executable")?;
             let mut c = Command::new("unshare");
             c.arg("-rn")
                 .arg(exe)
                 .arg("sandbox-exec")
+                .arg("--")
                 .arg(&canonical_dir)
                 .arg(&inv.run);
             c

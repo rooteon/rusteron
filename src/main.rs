@@ -72,6 +72,7 @@ enum Commands {
     #[command(hide = true)]
     SandboxExec {
         dir: PathBuf,
+        #[arg(allow_hyphen_values = true)]
         cmd: String,
     },
 }
@@ -163,15 +164,23 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
 }
 
 fn run_sandbox_exec(dir: &Path, cmd: &str) -> Result<ExitCode> {
-    #[cfg(target_os = "linux")]
-    rusteron::tension::apply_landlock_write_gate(dir)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, cmd);
+        bail!("sandbox-exec requires Linux Landlock; refusing to run unsandboxed");
+    }
 
-    use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new("sh")
-        .args(["-c", cmd])
-        .current_dir(dir)
-        .exec();
-    Err(anyhow::anyhow!("exec sh failed: {err}"))
+    #[cfg(target_os = "linux")]
+    {
+        rusteron::tension::apply_landlock_write_gate(dir)?;
+
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(dir)
+            .exec();
+        Err(anyhow::anyhow!("exec sh failed: {err}"))
+    }
 }
 
 fn run_hook_stop() -> Result<ExitCode> {
@@ -206,9 +215,16 @@ fn run_hook_stop() -> Result<ExitCode> {
     };
 
     let timeout = Duration::from_secs(cfg.oracle.timeout_secs.clamp(1, 25));
-    let Ok(report) = evaluate_tension_isolated(&ws, &cfg.invariant, timeout, &cfg.tension) else {
-        println!("{{}}");
-        return Ok(ExitCode::from(0));
+    let report = match evaluate_tension_isolated(&ws, &cfg.invariant, timeout, &cfg.tension) {
+        Ok(r) => r,
+        Err(e) => {
+            let out = serde_json::json!({
+                "decision": "continue",
+                "reason": format!("Equilibrium gate (rusteron): failed to evaluate invariants ({e:#}).")
+            });
+            println!("{out}");
+            return Ok(ExitCode::from(0));
+        }
     };
 
     if report.energy == 0 {

@@ -9,7 +9,7 @@
 
 When `rusteron` finishes, **one law holds**:
 
-$$T(W_{\text{after}}, I) < T(W_{\text{before}}, I) \quad \text{or} \quad W_{\text{after}} \equiv W_{\text{before}}$$
+$$(T(W_{\text{after}}, I) < T(W_{\text{before}}, I) \;\land\; \text{Passed}(W_{\text{before}}) \subseteq \text{Passed}(W_{\text{after}})) \quad \text{or} \quad W_{\text{after}} \equiv W_{\text{before}}$$
 
 Live workspace `W` is **never** mutated by a crashing oracle, a reward-hacking test edit, a symlink escape, or a side-effect written by `cargo test` / `build.rs`.
 
@@ -25,7 +25,7 @@ No single phase ever holds **Network + Code Execution** at the same time:
 
 ---
 
-## 2. Verified Guarantees (41/41 Passing Proofs)
+## 2. Verified Guarantees (46/46 Passing Proofs)
 
 Not promises — executable black-box theorems in `tests/`:
 
