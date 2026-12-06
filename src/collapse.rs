@@ -80,13 +80,32 @@ pub fn validate_patch_path(rel: &str) -> Result<PathBuf> {
     Ok(p.to_path_buf())
 }
 
+/// Verifies that neither `root.join(rel)` nor any existing ancestor component inside `root`
+/// is a symlink (closing symlink write-through escapes in both patch apply and collapse).
+pub fn ensure_no_symlink_in_path(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "refusing to traverse or overwrite existing symlink `{}`",
+                cur.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Applies a validated pure `PatchPayload` into an isolated superposition directory `W'`.
 pub fn apply_patch_to_dir(dir: &Path, patch: &PatchPayload) -> Result<()> {
     for op in &patch.ops {
         match op {
             PatchOp::Write { path, content } => {
                 let rel = validate_patch_path(path)?;
-                let dest = dir.join(rel);
+                ensure_no_symlink_in_path(dir, &rel)?;
+                let dest = dir.join(&rel);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -95,7 +114,8 @@ pub fn apply_patch_to_dir(dir: &Path, patch: &PatchPayload) -> Result<()> {
             }
             PatchOp::Delete { path } => {
                 let rel = validate_patch_path(path)?;
-                let dest = dir.join(rel);
+                ensure_no_symlink_in_path(dir, &rel)?;
+                let dest = dir.join(&rel);
                 if fs::symlink_metadata(&dest).is_ok() {
                     fs::remove_file(&dest)
                         .with_context(|| format!("applying patch delete to {}", dest.display()))?;
@@ -265,6 +285,7 @@ pub fn apply_diff_atomic(
     for change in &diff.changes {
         match change {
             FileChange::Added(rel, bytes) | FileChange::Modified(rel, _, bytes) => {
+                ensure_no_symlink_in_path(target, rel)?;
                 let dest = target.join(rel);
                 let parent = dest
                     .parent()

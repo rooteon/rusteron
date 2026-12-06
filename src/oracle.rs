@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_PROJECTION_FILES: usize = 200;
 pub const MAX_TAIL_BYTES: usize = 4096;
-pub const MAX_PATCH_CONTEXT_BYTES: usize = 128 * 1024;
+/// Kept at 64 KiB so the full serialized JSON + prompt stays strictly under Linux's
+/// 128 KiB `MAX_ARG_STRLEN` (`E2BIG`) limit even with failing tails and instructions.
+pub const MAX_PATCH_CONTEXT_BYTES: usize = 64 * 1024;
 pub const MAX_PATCH_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,43 +32,75 @@ pub struct Projection {
     pub energy: u64,
 }
 
-/// Redacts common secret/token/key patterns so sensitive values never leave the machine in a Projection.
+/// Redacts common secret/token/key patterns (ENV `=`, JSON/YAML `:`, PEM blocks, token prefixes)
+/// across both file snapshots and invariant stdout/stderr tails.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut in_pem_block = false;
+
     for line in input.split_inclusive('\n') {
+        let nl = if line.ends_with('\n') { "\n" } else { "" };
+
+        // Handle multi-line and inline PEM private key blocks.
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            out.push_str("[REDACTED_PEM_KEY]");
+            out.push_str(nl);
+            if !line.contains("-----END ") {
+                in_pem_block = true;
+            }
+            continue;
+        }
+        if in_pem_block {
+            if line.contains("-----END ") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+
         let upper = line.to_ascii_uppercase();
-        let has_kv_secret = [
-            "API_KEY=",
-            "SECRET=",
-            "TOKEN=",
-            "PASSWORD=",
-            "PRIVATE_KEY=",
-            "ACCESS_KEY=",
-        ]
-        .iter()
-        .any(|k| upper.contains(k));
+        let secret_keys = [
+            "API_KEY",
+            "SECRET",
+            "TOKEN",
+            "PASSWORD",
+            "PRIVATE_KEY",
+            "ACCESS_KEY",
+        ];
 
-        let has_token_prefix = ["sk-", "gho_", "ghp_", "ghs_", "AKIA", "AIza"]
+        let has_eq_secret = secret_keys
             .iter()
-            .any(|p| line.contains(p));
-
-        if has_kv_secret
+            .any(|k| upper.contains(&format!("{k}=")));
+        if has_eq_secret
             && let Some(eq_idx) = line.find('=')
         {
             out.push_str(&line[..=eq_idx]);
             out.push_str("[REDACTED]");
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push_str(nl);
             continue;
         }
+
+        // JSON / YAML style `"api_key": "..."` or `api_key: ...`
+        let has_colon_secret = secret_keys
+            .iter()
+            .any(|k| upper.contains(&format!("{k}\"")) || upper.contains(&format!("{k}:")));
+        if has_colon_secret
+            && let Some(colon_idx) = line.find(':')
+        {
+            out.push_str(&line[..=colon_idx]);
+            out.push_str(" \"[REDACTED]\"");
+            out.push_str(nl);
+            continue;
+        }
+
+        let has_token_prefix = ["sk-", "gho_", "ghp_", "ghs_", "AKIA", "AIza", "Bearer "]
+            .iter()
+            .any(|p| line.contains(p));
         if has_token_prefix {
             out.push_str("[REDACTED_SECRET_LINE]");
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push_str(nl);
             continue;
         }
+
         out.push_str(line);
     }
     out
@@ -102,8 +136,8 @@ pub fn build_projection(
             run: f.run.clone(),
             weight: f.weight,
             exit_code: f.exit_code,
-            stdout_tail: truncate_tail(&f.stdout_tail, MAX_TAIL_BYTES),
-            stderr_tail: truncate_tail(&f.stderr_tail, MAX_TAIL_BYTES),
+            stdout_tail: redact_secrets(&truncate_tail(&f.stdout_tail, MAX_TAIL_BYTES)),
+            stderr_tail: redact_secrets(&truncate_tail(&f.stderr_tail, MAX_TAIL_BYTES)),
         })
         .collect();
 
@@ -126,7 +160,14 @@ pub fn build_patch_projection(
     let mut used = 0usize;
     for rel in files.iter().take(MAX_PROJECTION_FILES) {
         let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "rusteron.toml" || name == ".gitignore" || name.starts_with(".env") {
+        if name == "rusteron.toml"
+            || name == ".gitignore"
+            || name.starts_with(".env")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+        {
             continue;
         }
         let Ok(bytes) = fs::read(branch_dir.join(rel)) else {
@@ -423,6 +464,13 @@ pub struct AgyPatchOracle {
 }
 
 impl AgyPatchOracle {
+    pub fn render_patch_prompt(&self, proj: &Projection) -> Result<String> {
+        Ok(format!(
+            "You are a zero-disk-access relaxation oracle. Return ONLY a JSON object matching the schema with `ops` to reduce Tension to 0.\n\n{}",
+            serde_json::to_string(proj)?
+        ))
+    }
+
     pub fn build_command_args(&self, prompt: &str) -> Vec<String> {
         let mut argv = vec![
             "-p".to_string(),
@@ -453,10 +501,7 @@ impl OracleRunner for AgyPatchOracle {
         tension: &TensionSnapshot,
     ) -> Result<OracleOutcome> {
         let proj = build_patch_projection(branch_dir, tracked_files, intents, tension);
-        let prompt = format!(
-            "You are a zero-disk-access relaxation oracle. Return ONLY a JSON object matching the schema with `ops` to reduce Tension to 0.\n\n{}",
-            serde_json::to_string(&proj)?
-        );
+        let prompt = self.render_patch_prompt(&proj)?;
         let argv = self.build_command_args(&prompt);
 
         let nonce = SystemTime::now()

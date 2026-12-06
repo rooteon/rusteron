@@ -6,7 +6,7 @@ use rusteron::collapse::{
 use rusteron::config::{CONFIG_FILE_NAME, RusteronConfig, generate_starter_config};
 use rusteron::cow::CowSuperpositionFactory;
 use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation_with_initial};
-use rusteron::tension::{CommandTensionEvaluator, evaluate_tension, evaluate_tension_isolated};
+use rusteron::tension::{CommandTensionEvaluator, evaluate_tension_isolated};
 use rusteron::watch::watch_workspace;
 use rusteron::world::{list_tracked_files, merkle_hash};
 use serde::Deserialize;
@@ -124,7 +124,7 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             let cfg = RusteronConfig::load(ws)?;
             let hash = merkle_hash(ws)?;
             let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
-            let report = evaluate_tension(ws, &cfg.invariant, timeout)?;
+            let report = evaluate_tension_isolated(ws, &cfg.invariant, timeout, &cfg.tension)?;
             println!("W={}", &hash[..hash.len().min(12)]);
             for r in &report.results {
                 let mark = if r.passed { "PASS" } else { "FAIL" };
@@ -149,7 +149,7 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             watch_workspace(ws, Duration::from_millis(750), || {
                 let cfg = RusteronConfig::load(ws)?;
                 let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
-                let report = evaluate_tension(ws, &cfg.invariant, timeout)?;
+                let report = evaluate_tension_isolated(ws, &cfg.invariant, timeout, &cfg.tension)?;
                 if report.energy > 0 {
                     let _ = run_relax_cmd(ws, None, mode, None, None)?;
                 }
@@ -206,7 +206,7 @@ fn run_hook_stop() -> Result<ExitCode> {
     };
 
     let timeout = Duration::from_secs(cfg.oracle.timeout_secs.clamp(1, 25));
-    let Ok(report) = evaluate_tension(&ws, &cfg.invariant, timeout) else {
+    let Ok(report) = evaluate_tension_isolated(&ws, &cfg.invariant, timeout, &cfg.tension) else {
         println!("{{}}");
         return Ok(ExitCode::from(0));
     };

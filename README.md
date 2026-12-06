@@ -25,7 +25,7 @@ No single phase ever holds **Network + Code Execution** at the same time:
 
 ---
 
-## 2. Verified Guarantees (37/37 Passing Proofs)
+## 2. Verified Guarantees (41/41 Passing Proofs)
 
 Not promises — executable black-box theorems in `tests/`:
 
