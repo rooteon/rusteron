@@ -46,11 +46,21 @@ cargo install --path .
 cargo install --git https://github.com/rooteon/rusteron
 
 # In any workspace
-rusteron init                    # Auto-detects Cargo / npm / pytest -> rusteron.toml
-rusteron status                  # blake3 Merkle hash of W + T(W, I); exits 0 iff T == 0
-rusteron relax --collapse ask    # CoW relaxation -> unified diff -> [y/N] atomic collapse
-rusteron relax --collapse never  # Dry-run full convergence without touching W
-rusteron watch                   # Foreground watcher; triggers relax whenever T(W, I) > 0
+rusteron init                         # Auto-detects Cargo / npm / pytest -> rusteron.toml
+rusteron status                       # blake3 Merkle hash of W + T(W, I); exits 0 iff T == 0
+
+# Manual / Interactive / Automatic Collapse Modes
+rusteron relax --collapse never       # Dry-run inside CoW; print diff without touching W
+rusteron relax --collapse ask         # Interactive: show diff + prompt [y/N] before atomic collapse
+rusteron relax --collapse auto        # Automatic collapse (only when T strictly decreases)
+rusteron relax --parallel 2           # Race 2 isolated CoW branches; pick lowest T + smallest diff
+
+# Intent on Equilibrium (T: 0 -> 0; requires human --collapse ask or dry-run --collapse never)
+rusteron relax --intent "Add median() with unit tests" --collapse ask
+
+# Continuous Self-Healing Field
+rusteron watch --collapse ask         # Watch workspace; prompt [y/N] whenever T(W, I) > 0
+rusteron watch --collapse auto        # Fully automatic self-healing loop on save
 ```
 
 ### Antigravity CLI (`agy`) Receptor Plugin
