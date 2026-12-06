@@ -1,155 +1,169 @@
-# `rusteron v1.0` — Proof-Carrying Reality Lattice Architecture (Atlas 4-Critic Hardened)
+# `rusteron v1.0` — Proof-Carrying Reality Lattice Architecture (Subtractive $\delta S = 0$ Spec)
 
 **Date:** 2026-12-06  
 **Repository:** `/home/null/Documents/rusteron`  
-**Status:** Hardened Architecture Spec — Audited by Atlas `correctness-critic`, `security-critic`, `code-quality-critic`, and `integration-critic` (all CRITICAL/HIGH findings resolved below)
+**Status:** Round-2 Subtractive Convergence (simplified by deleting redundant types/flags while closing every CRITICAL & HIGH defect from Rounds 1 & 2)
 
 ---
 
-## 1. Architectural Shift (From `v0.3.2` Tool to `v1.0` Universal Substrate)
+## 1. Essence (One Substance, Zero Bloat, Zero New Crates)
 
-In `v0.3.2`, `rusteron` acts as a driver calling an oracle (`agy`/`cmd`) and relying on `git` for history. **`rusteron v1.0` inverts the dependency arrow** so *any* intelligence (`agy`, Claude, Codex, `atlas-orchestrator`, CI, humans) plugs *into* `rusteron`:
+`rusteron v1.0` inverts the dependency arrow so *any* intelligence (`agy`, Claude, Codex, `atlas-orchestrator`, CI, humans) plugs *into* `rusteron` — with zero `.git/` requirement and zero new Cargo crates:
 
-- `rusteron` becomes a standalone **Proof-Carrying Reality Lattice** (zero `.git/` requirement, zero new Cargo crates) built around **one immutable content-addressed object (`StateNode`)**, **one shared Transition Gate (`gate::commit_transition`)**, and **four universal operations (`open`, `crystallize`, `discard`, `log`/`revert`/`verify`)**.
-- Existing `rusteron relax` continues to run its multi-step/parallel/tunneling loop (`field::run_relaxation_with_initial`) cleanly and delegates final commit + receipt persistence to the **exact same `gate::commit_transition`** used by `crystallize` (zero duplicated collapse gates, 100% compatibility with all 46 existing tests!).
+- **One immutable object (`StateNode`)** stored directly under `<workspace>/.rusteron/{HEAD, LOCK, objects/<id>.json, .gitignore}` (`0700` dir, `0600` files, `.rusteron/.gitignore` = `*\n`).
+- **One diff representation (`WorkspaceDiff` / `FileChange`)** — directly `Serialize`/`Deserialize`, reversible via `WorkspaceDiff::invert()` (true involution including Unix file modes!). No parallel `StoredDiff` AST.
+- **One evaluation law (`probe := W ⊕ Δ`)** — `crystallize`, `relax`, and `verify` ALL reconstruct `probe` as a fresh CoW clone of `W` patched with `Δ` before evaluating `T(probe)`. This eliminates gitignored split-reality, `work/` pollution, multi-step `Tension` side-effect leaks, and untrusted session caches in one primitive.
+- **One commit gate (`gate::commit_transition`)** shared by `crystallize` and `relax`.
 
----
-
-## 2. Hard Invariants & Resolved Adversarial Threats
-
-Every threat surfaced by the 4 isolated Atlas critics (`C1–C5`, `H1–H6`, `SEC-01–SEC-10`, `Q1–Q11`, `S1–S8`) is closed by contract:
-
-1. **Honest Proof Semantics (`Equilibrium Receipt`):** `StateNode` is a tamper-evident, content-addressed `blake3` receipt whose truth is **independently replayable** via `rusteron verify [id]`.
-2. **Single Reversible `StoredDiff` (No 4× Duplication, Binary-Safe, Zero New Crates):** `StateNode` stores ONE canonical `delta: StoredDiff` (sorted unique relative UTF-8 paths; `StoredBytes::Utf8(String) | StoredBytes::Hex(String)` with a ~20-LOC internal hex codec; Unix `mode: Option<u32>` preserved on `Added`/`Modified`/`Deleted`). `inverse` (`Δ⁻¹`) is derived deterministically in memory via `WorkspaceDiff::invert()`.
-3. **Single Source of Truth for Ruler Freeze (`world::law_hash`):**
-   - `WalkBuilder` in `src/world.rs` sets `.ignore(false)` and `.parents(false)` (closing `.ignore` and parent-directory drift between `W` and `~/.cache/rusteron/...`) and always force-includes `rusteron.toml` (even if gitignored).
-   - `[field] protect = [...]` uses **normalized path-component prefixes** (`"tests/"`, `"specs/"`). `RusteronConfig::validate()` rejects `""`, leading `/`, `..`, `\`, NUL, and glob metacharacters (`*`, `?`, `[`, `{`) so patterns like `"tests/**"` can never silently fail open!
-   - `world::law_hash(root, protect)` hashes domain-tagged, length-delimited records for: (a) `rusteron.toml` (rejecting symlinks), (b) `.gitignore` files in non-ignored directories (so `.pytest_cache/.gitignore` never false-trips), and (c) all tracked files matching `matches_protected_prefix` (rejecting symlinks). `field::has_protected_tampering` delegates directly to `world::law_hash` (deleting duplicate directory walkers).
-4. **Strict ID, Path, Symlink & Secret Security:**
-   - `StateNode` IDs (`HEAD`, `parent`, CLI `[id]`) MUST match `^[0-9a-f]{64}$` (or unique hex prefix `>= 8` chars resolved only inside `objects/`).
-   - Session IDs are CSPRNG-generated (`/dev/urandom`, 16 bytes -> 32 lowercase hex chars) and strictly validated against `^[0-9a-f]{16,64}$`. Session paths are ALWAYS derived as `sessions_root.join(&validated_id)` (never trusting `branch_dir` from `session.json`), and `session.workspace` must match canonical active `ws`.
-   - `validate_stored_diff(diff, allow_law_files)` runs unconditionally on `StateNode` load AND inside `apply_diff_atomic`: rejects empty/absolute/`..`/NUL/duplicate paths, rejects `.git`/`.rusteron`, rejects `rusteron.toml`/`.gitignore`/`protect` unless `allow_law_files`, rejects ignored paths, and rejects symlink creation/modification/deletion.
-   - `apply_diff_atomic` checks `ensure_no_symlink_in_path` on `Added`, `Modified`, **AND `Deleted`**, uses `OpenOptions::new().write(true).create_new(true)` with a unique nonce (no predictable `pid` temp file), runs `Deleted` deepest-first (pruning newly emptied parent dirs) **before** `Added`/`Modified` (eliminating `EISDIR` on file↔dir swaps!), and performs **All-or-Nothing transactional rollback** (restoring pre-mutation bytes + permissions + pruning created dirs on mid-batch I/O failure).
-   - `.rusteron/` is created with mode `0700` (`objects/*.json` mode `0600`) and automatically contains `.rusteron/.gitignore` (`*\n`) so `git add -A` never commits lattice receipts; persisting a `StateNode` whose `delta` contains secret patterns (`oracle::redact_secrets` / `.env*` / `*.pem` / `*.key`) fails closed unless `--allow-secret-receipt` is explicitly passed.
-   - `evaluate_tension_isolated` clears inherited secret env vars (`env_clear()`, forwarding only safe allowlist `PATH`, `HOME`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`, `LANG`, `USER`) and redacts `stdout_tail`/`stderr_tail`.
-5. **Transactional Locking & Zero Split-Brain (`LOCK`):**
-   - Exclusive `flock` on `.rusteron/lattice/LOCK` guards the commit critical section (`re-verify merkle_hash(W) == base_hash` & `HEAD == expected_parent` → write `objects/<id>.json.tmp` → `apply_diff_atomic(W)` → rename `objects/<id>.json.tmp` → atomic `HEAD.tmp -> HEAD`). If `apply_diff_atomic` fails, remove `.tmp`; if `HEAD` rename fails after `W` mutated, roll back `W` with `Δ⁻¹` and remove `.tmp`.
-   - `crystallize` acquires an exclusive `flock` on `session.lock`, snapshots `work/` into a disposable CoW probe before computing `world_after`, `Δ`, and running `evaluate_tension_isolated` on the probe (so `work/` stays unpolluted across dry-runs/declines and `world_after` is always computed **before** `T`!).
-6. **Pre-Exec Human Gate for `--amend-law`:**
-   - If `H(I') != H(I)` without `--amend-law`, reject immediately (exit `1`).
-   - With `--amend-law`: resolve `mode = collapse_override.unwrap_or(cfg.field.collapse)` FIRST and **refuse `CollapseMode::Auto`** (exit `2`, whether from CLI or `rusteron.toml`). Display the exact law diff and require interactive `[y/N]` confirmation (for `Ask`) **BEFORE** executing `W'/rusteron.toml`'s invariants (preventing pre-confirmation RCE!), and enforce `W`'s `cfg.tension` (forbidding sandbox downgrade in `W'/rusteron.toml`).
+*(Honest scope note: `open` / `mode = "direct"` provide cooperative scratchpad isolation; full capability separation — `Network ∩ Exec = ∅` — is guaranteed strictly by `mode = "patch"` + `[tension] offline = true, sandbox = true`.)*
 
 ---
 
-## 3. Core Data Contracts (Frozen Signatures for `atlas-weave`)
+## 2. Core Laws & Frozen Contracts
 
-### 3.1 `src/collapse.rs`
-- Keep `apply_diff_atomic(target, diff, expected_base_hash, current_hash_fn)` 4-arg signature unchanged for all existing callers; add `pub fn apply_diff_atomic_with_hook(...)` for transactional rollback testing.
-- `FileChange` preserves `mode: Option<u32>` on Unix (`Added`, `Modified`, `Deleted`); reject deleted symlinks in `compute_diff`.
-- `pub fn WorkspaceDiff::invert(&self) -> WorkspaceDiff`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct StoredDiff { pub changes: Vec<StoredChange>, pub changed_lines: usize }` (UTF-8 or internal hex `StoredBytes`, zero new crates).
-- `pub fn validate_stored_diff(diff: &WorkspaceDiff, allow_law_files: bool, protect: &[String]) -> Result<()>`
+### 2.1 `src/world.rs` & `src/config.rs` (Single Source of Truth for `W` and `H(I)`)
+- **Shared `WalkBuilder` helper:** unconditionally prunes `.git` and `.rusteron`; sets `.hidden(false)`, `.git_ignore(true)`, `.git_global(false)`, `.git_exclude(false)`, `.ignore(false)`, `.parents(false)`, `.require_git(false)`.
+- **`list_tracked_files(root)`:** uses the shared walker AND always force-includes `rusteron.toml` if present on disk (even if gitignored). Rejects non-UTF-8 relative paths explicitly.
+- **`merkle_hash(root)`:** deterministic `blake3` over sorted `list_tracked_files(root)` including Unix file mode (`meta.permissions().mode() & 0o777` on `#[cfg(unix)]`, `0` otherwise) for regular files (`F:<mode>:<bytes>`) and `L:<target>` for symlinks — ensuring `chmod +x` changes `merkle_hash(W)`.
+- **`FieldConfig.protect: Vec<PathBuf>`** (deserialized from `Vec<String>` in `rusteron.toml`, validated via `normalize_protect_pattern`):
+  - `pub fn normalize_protect_pattern(pat: &str) -> Result<PathBuf>`: strips trailing `/` only; requires at least one `Component::Normal` and **rejects** `""`, `.` / `./`, leading `/`, `..`, `\`, NUL, and glob metacharacters (`*`, `?`, `[`, `{`).
+  - `pub fn matches_protected_prefix(rel: &Path, protect: &[PathBuf]) -> bool`: component-wise `rel.starts_with(p)`.
+- **`pub fn law_hash(root: &Path, protect: &[PathBuf]) -> Result<String>`:** domain-tagged, length-delimited `blake3` over raw bytes (no TOML parse!):
+  1. `b"TOML"`: `rusteron.toml` (`MISSING` tag if absent so unit tests without `rusteron.toml` pass; `Err` if symlink!).
+  2. `b"IGN"`: every `.gitignore` found by the shared walker (pruning `.git` & `.rusteron` and ignoring gitignored cache dirs like `.pytest_cache/`; `Err` if symlink!).
+  3. `b"PROT"`: every path in `list_tracked_files(root)` matching `matches_protected_prefix` (`Err` if symlink!).
 
-### 3.2 `src/world.rs`
-- `pub fn normalize_protect_pattern(pat: &str) -> Result<PathBuf>`
-- `pub fn matches_protected_prefix(rel: &Path, pat: &str) -> bool` (component-wise `Path::starts_with`)
-- `pub fn law_hash(root: &Path, protect: &[String]) -> Result<String>` (domain-tagged `blake3` over `rusteron.toml`, non-ignored `.gitignore`s, and tracked protected files; rejects symlinks on `rusteron.toml` / `.gitignore` / protected paths).
+### 2.2 `src/collapse.rs` (Single Reversible `WorkspaceDiff` + Transactional Collapse)
+- **`FileChange`** (directly `Serialize`/`Deserialize` using a ~20-LOC internal UTF-8-or-hex `#[serde(with = "bytes_codec")]`, zero new crates):
+  - `Added { path: PathBuf, bytes: Vec<u8>, mode: Option<u32> }`
+  - `Modified { path: PathBuf, old_bytes: Vec<u8>, new_bytes: Vec<u8>, old_mode: Option<u32>, new_mode: Option<u32> }`
+  - `Deleted { path: PathBuf, bytes: Vec<u8>, mode: Option<u32> }`
+- **`compute_diff(base, candidate, filter_files)`:**
+  - Rejects added, modified, **and deleted** symlinks.
+  - Emits `Modified` whenever `old_bytes != new_bytes || old_mode != new_mode`.
+  - For `(in_base = true, in_cand = false)`: emits `Deleted` ONLY when `!candidate.join(&rel).exists()` (so adding `*.log` to `.gitignore` via `--amend-law` never deletes an existing kept file in `W`!).
+- **`WorkspaceDiff::invert(&self) -> WorkspaceDiff`:** exact involution (`Added <-> Deleted` preserving `mode`; `Modified` swaps `(old_bytes, new_bytes)` and `(old_mode, new_mode)`).
+- **`pub fn validate_diff(diff: &WorkspaceDiff, allow_law_files: bool, protect: &[PathBuf]) -> Result<()>`** (100% stateless — zero `root: &Path`, zero historical `.gitignore` paradox!):
+  - Rejects empty/absolute/`..`/prefix/NUL/non-UTF-8 paths, duplicate paths, `.git`, `.rusteron`.
+  - Unless `allow_law_files`, rejects `rusteron.toml`, any `.gitignore`, and any path matching `matches_protected_prefix(rel, protect)`.
+- **Transactional `apply_diff_atomic`:**
+  - Keeps the existing 4-arg public signature `apply_diff_atomic(target, diff, expected_base_hash, current_hash_fn)` (delegating with `allow_law_files = false, protect = &[]`) and adds `pub fn apply_diff_atomic_checked(target, diff, expected_base_hash, allow_law_files, protect, current_hash_fn)` (test fault-injection hook stays private inside `mod tests`, never exported).
+  - Calls `validate_diff` and `ensure_no_symlink_in_path` on `Added`, `Modified`, **and `Deleted`**.
+  - Executes `Deleted` deepest-first (pruning newly emptied parent dirs up to `target`) **before** `Added`/`Modified` (eliminating `EISDIR` on file↔dir swaps).
+  - Writes temp files via `OpenOptions::new().write(true).create_new(true)` with `pid + atomic_counter` nonce; applies `mode` on `Added` and `Modified`.
+  - **All-or-Nothing Rollback:** records pre-mutation descriptors (`Existed { bytes, perms }` vs `Absent`, plus `created_dirs`) in memory; on any mid-batch I/O error, reverses `Added`/created dirs and restores `Modified`/`Deleted` via temp-file + `set_permissions` + `rename` (attaching any rollback error to the returned `Err`).
 
-### 3.3 `src/lattice.rs` *(new — pure receipt store, zero `cow`/`tension` exec coupling)*
+### 2.3 `src/tension.rs` (Safe Env Hygiene & Monotonic Isolation)
+- Strip secret-shaped env vars (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `*_PASS`, `*_CREDENTIAL*`, `*_AUTH*`, `AWS_*`, `OPENAI_*`, `ANTHROPIC_*`, `GEMINI_*`, `GITHUB_*`, `GH_*`) **before** setting `TMPDIR` (preserving `LC_ALL`, `LD_LIBRARY_PATH`, `VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, `NIX_*`, etc., so all real toolchains work seamlessly).
+- Redact `stdout_tail` and `stderr_tail` via `oracle::redact_secrets`.
+- `TensionIsolation::join(&self, other: &Self) -> Self` (`offline: self.offline || other.offline`, `sandbox: self.sandbox || other.sandbox`).
+
+### 2.4 `src/cow.rs` (Single Cache Dir Helper + Safe Pure-Rust CoW)
+- `pub fn resolve_cache_dir(source: &Path, subdir: &str) -> Result<PathBuf>` (keeps `resolve_cache_root` delegating to `"runs"` and private `_with_base` for unit tests): prefers same-`st_dev` `${XDG_CACHE_HOME:-$HOME/.cache}/rusteron/<subdir>`; fallback uses `std::env::temp_dir().join(format!("rusteron-{uid}")).join(subdir)` created `0700` and verified `uid == getuid() && !is_symlink` (zero multi-user `/tmp` DoS!).
+- `pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()>`: skips `.rusteron` entries and copies symlinks **non-dereferencing** via `symlink_metadata`/`read_link`/`unix::fs::symlink` (preserving compatibility with `tests/v031_closure_proof.rs` and Python `.venv/` / Nix workspaces!).
+
+### 2.5 `src/lattice.rs` *(new — pure receipt store, zero `cow`/`tension` execution)*
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TransitionKind { Relax, Partial, Intent, AmendLaw }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Actor { Agy, Cmd, External, Human }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateNodeDraft {
+pub struct StateNode {
     pub schema_version: u32,                    // 1
-    pub parent: Option<String>,
-    pub kind: TransitionKind,
-    pub actor: Actor,
-    pub world_before: String,
-    pub world_after: String,
-    pub law_before: String,
-    pub law_after: String,
+    pub id: String,                             // blake3(canonical_bytes(self))
+    pub parent: Option<String>,                 // previous HEAD iff HEAD.world_after == world_before (else None = new epoch)
+    pub world_before: String,                   // merkle_hash(W_before)
+    pub world_after: String,                    // merkle_hash(W_after)
+    pub law_before: String,                     // law_hash(W_before, protect_before)
+    pub law_after: String,                      // law_hash(W_after, protect_after)
     pub energy_before: u64,
     pub energy_after: u64,
     pub failing_before: Vec<(String, String)>,  // sorted (name, run)
     pub failing_after: Vec<(String, String)>,   // sorted (name, run)
-    pub passed_preserved: bool,
-    pub isolation: TensionIsolation,            // derives PartialEq, Eq
-    pub delta: StoredDiff,
+    pub delta: WorkspaceDiff,                   // single reversible Δ; Δ⁻¹ = delta.invert()
     pub timestamp_ms: u128,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateNode {
-    pub id: String,                             // blake3(canonical_bytes(&draft))
-    #[serde(flatten)]
-    pub draft: StateNodeDraft,
-}
 ```
-- `StateNode::canonical_bytes(draft: &StateNodeDraft) -> Vec<u8>` (explicit length-prefixed binary preimage fed into `blake3::Hasher`, never dependent on JSON whitespace).
-- `LatticeStore`: `open(ws)`, `lock_exclusive()`, `head()`, `stage_node(&draft)`, `finalize_node(&id)`, `abort_staged(&id)`, `set_head(Option<&str>)`, `load(&id_or_prefix)`, `log(limit)`, `verify_integrity(&node)` (checks `id` format, `canonical_bytes` hash, cycle protection, and `validate_stored_diff`).
+- `StateNode::canonical_bytes(&self) -> Vec<u8>`: deterministic length-prefixed binary preimage of all fields except `id` (immune to JSON whitespace/key ordering).
+- `StateNode::seal(mut self) -> Self` computes `self.id`.
+- `StateNode::passed_preserved(&self) -> bool`: `failing_after.iter().all(|f| failing_before.contains(f))` (derived, never forged!).
+- `LatticeStore::open(ws)` ensures `.rusteron/` (`0700`), `.rusteron/objects/` (`0700`), and `.rusteron/.gitignore` (`*\n`), rejecting symlinks along `.rusteron/*`.
+- `lock_exclusive(&self) -> Result<File>` uses Rust std `File::lock()` on `.rusteron/LOCK` (zero new crates!).
+- `head()`, `set_head(Option<&str>)` (atomic temp+rename, unlinks `HEAD` on `None`), `write_object(&StateNode)` (`0600` atomic temp+rename), `remove_object(&id)`, `load(&id_or_prefix)` (validates `^[0-9a-f]{64}$` or unique hex prefix `>= 8` chars, verifies `node.id == filename_id` and `blake3(canonical_bytes) == node.id` and `validate_diff(&node.delta, node.law_before != node.law_after, &[])`), `log(limit)` (cycle-safe visited set).
 
-### 3.4 `src/cow.rs` & `src/session.rs` *(new)*
-- `src/cow.rs`: expose `pub fn resolve_cache_subdir(source: &Path, subdir: &str) -> Result<PathBuf>` (uses `0700` non-symlink dir validation on fallback), `pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()>` (skips `.rusteron` and refuses symlinks escaping `canonical_source`).
-- `src/session.rs`: `SessionManifest { schema_version: 1, id, workspace, base_hash, law_hash, initial_energy, initial_failing: Vec<(String, String)>, created_ms }`; operations `open`, `load`, `list`, `discard`, `gc(max_age_secs)` (reaps via non-blocking `flock` + TTL or missing workspace, never dead `open` PID!).
+### 2.6 `src/session.rs` *(new — minimal cooperative CoW session lease)*
+- `SessionManifest { schema_version: 1, id: String, workspace: PathBuf, base_hash: String, law_hash: String, created_ms: u128 }` (no spoofable `initial_energy`, `initial_failing`, `branch_dir`, or dead-on-arrival `pid`!).
+- Session ID: 16 bytes from `/dev/urandom` -> 32 lowercase hex chars; validated against `^[0-9a-f]{16,64}$`. Path always derived as `resolve_cache_dir(ws, "sessions")?.join(&id)`; `work_dir = session_dir.join("work")`; verifies `session.workspace == fs::canonicalize(ws)`.
+- `open(ws)` clones `W -> work/` first, then computes `base_hash` and `law_hash` **from `work/`** (consistent snapshot!).
+- `list(ws)`, `load(ws, id)`, `lock_session(&session_dir)` (`File::lock()` on `session.lock`), `discard(ws, id)`, `gc(ws, max_age_secs)` (scans both XDG and temp fallback roots for `sessions/` AND `runs/`, reaping unlocked entries via `File::try_lock()` whose workspace is missing or age exceeds `max_age_secs`).
 
-### 3.5 `src/gate.rs` *(new — unified Transition Gate shared by `crystallize`, `relax`, `revert`, `verify`)*
-- `commit_transition(...)`: acquires `.rusteron/lattice/LOCK`, enforces `validate_collapse_mode` + `amend_law` + secret check + `merkle_hash(W) == base_hash`, stages `StateNode`, executes transactional `apply_diff_atomic(W)`, atomically finalizes `objects/<id>.json` and `HEAD` (with full rollback on `HEAD` failure).
-- `crystallize_session(...)`: accepts `(T' < T && passed_preserved)` OR `(T_0 == 0 && T' == 0 && !delta.is_empty() && passed_preserved)` (forbidding `--collapse auto` when `!strict_decrease` or `--amend-law`); evaluates `T'` inside a disposable CoW clone of `work/`; preserves session on `--collapse never` or `[N]` decline, removes session only on committed collapse.
-- `revert_head(...)`: targets `HEAD` (or explicit `id == HEAD`), verifies `StateNode` integrity and `merkle_hash(W) == node.world_after`, requires `--amend-law` + non-`auto` if `law_before != law_after`, applies `delta.invert()` transactionally under `LOCK`, and sets `HEAD = node.parent` (deleting `HEAD` if `None`).
-- `verify_node(...)`: verifies `StateNode` integrity + contiguous chain from `HEAD` (or direct match if `W == node.world_after` or `W == node.world_before`), reconstructs `W_before` and `W_after` in disposable CoW clones, verifies `merkle_hash` and `law_hash` **before** running `T`, replays `T(W_before)` and `T(W_after)` in separate CoW clones under `node.isolation`, and confirms `energy_before`, `energy_after`, and `passed_preserved`.
+### 2.7 `src/field.rs` (Unified `law_hash` + `W ⊕ Δ` Step Probe)
+- `FieldParams` gains `#[derive(Default)]` and `pub protect: Vec<PathBuf>` (5 unit tests updated with `..Default::default()`).
+- `has_protected_tampering(base, candidate, protect)` compares `world::law_hash(base, protect) != world::law_hash(candidate, protect)` (returning `true` on `Err` — fail-closed, deleting `collect_gitignore_map`).
+- Each branch evaluates `T` on a **disposable CoW clone of `branch.path()`** (so Step-`k` `Tension` side-effects never leak into Step-`k+1` or `delta`).
+- `RelaxOutcome::Converged` and `RelaxOutcome::Stalled` return `failing_after: Vec<(String, String)>` so `main.rs` feeds directly into `gate::commit_transition` without recomputing `T`.
+
+### 2.8 `src/gate.rs` *(new — ONE Transition Gate for `crystallize`, `relax`, `revert`, `verify`)*
+- **`pub fn commit_transition(...) -> Result<StateNode>`:**
+  - Called by both `crystallize` and `relax` **after** any interactive `[y/N]` prompt (never holds `LOCK` during `stdin`!).
+  - Enforces `law_before == law_after || allow_amend_law`, `validate_collapse_mode(mode, strict_decrease && !law_changed)`.
+  - Acquires `.rusteron/LOCK`, verifies `merkle_hash(W) == base_hash`, determines `parent = head if head.world_after == base_hash else None` (clean new epoch after out-of-band edits!).
+  - Executes `apply_diff_atomic_checked(W, &delta, ...)`, computes `world_after = merkle_hash(W)`, seals `StateNode`, writes `objects/<id>.json` (`0600`), updates `HEAD` atomically — on object/HEAD write error, rolls back `W` via `delta.invert()` and removes any written object file!
+- **`pub fn crystallize_session(...) -> Result<CrystallizeResult>`:**
+  - Locks `session.lock`, verifies `merkle_hash(ws) == session.base_hash`.
+  - Computes `Δ = compute_diff(ws, &work_dir, list_tracked_files)` (rejects empty `Δ` with exit `1`).
+  - Checks `law_changed = (law_before != law_after)` using `ws/rusteron.toml` (`law_before`) and `work_dir/rusteron.toml` (`law_after`). Without `--amend-law`, rejects `law_changed` (exit `1`).
+  - Resolves `mode = collapse_override.unwrap_or(cfg.field.collapse)`. Rejects `Auto` whenever `law_changed || amend_law` (exit `2`).
+  - **Pre-Exec Gate for modified `rusteron.toml`:** if `Δ` modifies `rusteron.toml`, refuses non-interactive `--collapse never` (exit `2` — zero pre-confirmation RCE!), shows full `rusteron.toml` diff, and requires `[y/N]` **before** executing `T(probe)` (and floors `probe`'s `[tension]` with `W`'s `cfg.tension.join(&probe_cfg.tension)` so `W'` can never downgrade isolation!).
+  - **Unified `W ⊕ Δ` Evaluation:** measures `T_before` on a clean CoW clone of `W` (`probe_before`), and measures `T_after` on `probe_after := clone_tree_cow(W)` patched with `Δ`!
+  - Acceptance predicate: `(!has_regression_on_shared_invariants) && (T_after < T_before || (T_before == 0 && T_after == 0) || amend_law)` with `validate_collapse_mode(mode, T_after < T_before && !law_changed)`.
+  - For `--collapse never`: prints diff + tension summary, keeps session open, returns exit `0`. For `Ask`: prompts `[y/N]` once (unless already confirmed on law-amendment); on `y`/`Auto`, calls `commit_transition` and removes session!
+- **`pub fn revert_head(...) -> Result<StateNode>`:**
+  - Defaults collapse mode to `Ask` (never inherits `Auto` from `rusteron.toml`; rejects `Auto` with exit `2`).
+  - Loads `HEAD` (requires target `id == HEAD` if `[id]` given), runs `verify_integrity`, verifies `merkle_hash(ws) == node.world_after`. Requires `--amend-law` if `node.law_before != node.law_after`.
+  - Prints inverse diff `Δ⁻¹` and prompts `[y/N]` before acquiring `LOCK` (for `Ask`; `Never` prints diff and exits `0`).
+  - Under `LOCK`: applies `node.delta.invert()` via `apply_diff_atomic_checked`, atomically sets `HEAD = node.parent` (rolling back `W` if `set_head` fails!).
+- **`pub fn verify_node(...) -> Result<()>`:**
+  - Loads `HEAD` (exit `2` if no `HEAD` and no `[id]`), requires target `id` to be reachable in `HEAD`'s contiguous parent chain (`cur.world_before == prev.world_after`), verifies `merkle_hash(ws) == HEAD.world_after` (exit `2` if workspace dirty).
+  - Walks backward from `HEAD` inside a disposable CoW clone applying `delta.invert()` and verifying each intermediate `merkle_hash` to reconstruct `W_after` and `W_before` (verifying `world_before`, `world_after`, `law_before`, `law_after`, and transition legality: non-empty `delta`, `passed_preserved` for non-`AmendLaw`, `energy_after < energy_before` when `energy_before > 0` and non-`AmendLaw`).
+  - Replays `T(W_before)` and `T(W_after)` in separate disposable CoW clones using each tree's own `rusteron.toml` floored with `active_cfg.tension.join(&probe_cfg.tension)` — **requiring `offline && sandbox` unless `--allow-unsafe-replay` is passed** (closing untrusted-repo replay RCE!).
+  - Asserts replayed `energy_before`, `energy_after`, `failing_before`, and `failing_after` match the receipt identically (exit `1` on any mismatch or tampering!).
 
 ---
 
-## 4. File-Disjoint Module Plan (`atlas-weave` Ready)
+## 3. Compile-Safe `atlas-weave` Wave DAG (100% File-Disjoint)
 
-| Wave | Module(s) | Ownership |
+| Wave | Files Owned | Deliverable |
 |---:|---|---|
-| **0 (Pre-seed)** | `src/lib.rs`, `src/tension.rs` | Export `pub mod lattice; pub mod session; pub mod gate;`; derive `PartialEq, Eq` on `TensionIsolation` + `env_clear()` safe allowlist + redact tails |
-| **1 (Parallel)** | `src/collapse.rs` | Transactional rollback `apply_diff_atomic`, `Deleted` symlink guard & deepest-first ordering, Unix `mode` preservation, `WorkspaceDiff::invert`, `StoredDiff` (internal hex codec), `validate_stored_diff` |
-| **1 (Parallel)** | `src/world.rs`, `src/config.rs` | `WalkBuilder` `.ignore(false)`/`.parents(false)`, force-include `rusteron.toml`, `normalize_protect_pattern`, `matches_protected_prefix`, `law_hash`; `FieldConfig.protect` + validation |
-| **1 (Parallel)** | `src/cow.rs` | `resolve_cache_subdir` (`0700` check), `pub fn clone_tree_cow` (skip `.rusteron`, reject escaping symlinks) |
-| **2 (Parallel)** | `src/lattice.rs` | `StateNodeDraft`, `StateNode`, `canonical_bytes`, `LatticeStore` (`LOCK`, `stage`/`finalize`/`abort`, `HEAD`, `log`, `verify_integrity`, `.rusteron/.gitignore`) |
-| **2 (Parallel)** | `src/session.rs` | `SessionManifest`, CSPRNG IDs, `session.lock`, `open`, `load`, `list`, `discard`, `gc` |
-| **2 (Parallel)** | `src/field.rs` | Add `pub protect: Vec<String>` (`#[derive(Default)]`) to `FieldParams`; replace `has_protected_tampering` with `world::law_hash`; return winning `world_after`/`failing_after` for `gate::commit_transition` |
-| **3 (Root)** | `src/gate.rs`, `src/main.rs` | Unified `commit_transition`, `crystallize_session`, `revert_head`, `verify_node`; CLI commands (`open [--json]`, `sessions`, `crystallize`, `discard`, `gc`, `log`, `revert`, `verify`) + `relax` wired to `commit_transition` |
+| **0 (Foundation)** | `src/lib.rs`, `src/world.rs`, `src/config.rs`, `src/tension.rs`, plus compiling placeholder files `src/lattice.rs`, `src/session.rs`, `src/gate.rs` | `WalkBuilder` `.ignore(false)`/`.parents(false)`, `merkle_hash` with Unix mode, `normalize_protect_pattern`, `matches_protected_prefix`, `law_hash`; `FieldConfig.protect`; `TensionIsolation::join` + secret env-var scrub + tail redaction; placeholder module declarations |
+| **1 (Parallel)** | `src/collapse.rs` | `FileChange` with `mode` (`old_mode`/`new_mode` on `Modified`), internal hex/UTF-8 serde codec, `WorkspaceDiff::invert()`, `validate_diff`, `Deleted` symlink guard & deepest-first ordering, All-or-Nothing transactional rollback |
+| **1 (Parallel)** | `src/cow.rs` | `resolve_cache_dir` (`rusteron-{uid}` `0700` fallback), `pub fn clone_tree_cow` (skips `.rusteron`, copies symlinks non-dereferencing) |
+| **2 (Parallel)** | `src/lattice.rs` | `StateNode`, `canonical_bytes`, `seal`, `passed_preserved`, `LatticeStore` (`.rusteron/{HEAD,LOCK,objects/,.gitignore}`, `0700`/`0600`, `load`, `log`, `verify_integrity`) |
+| **2 (Parallel)** | `src/session.rs` | `SessionManifest`, CSPRNG 32-hex IDs, `session.lock`, `open`, `load`, `list`, `discard`, `gc` (both XDG & temp roots, `sessions/` & `runs/`) |
+| **2 (Parallel)** | `src/field.rs` | `FieldParams { protect, ..Default }`, `has_protected_tampering -> world::law_hash`, disposable CoW step probes, `failing_after` in `RelaxOutcome` |
+| **3 (Root)** | `src/gate.rs`, `src/main.rs` | `commit_transition`, `crystallize_session`, `revert_head`, `verify_node`; CLI (`open [--json]`, `sessions`, `crystallize`, `discard`, `gc`, `log`, `revert`, `verify`) + `relax` wired to `commit_transition` |
 
 ---
 
-## 5. CLI & Exit-Code Contract
+## 4. CLI & Exit-Code Contract
 
 ```text
-rusteron open [--json]                                 # Prints id & W' path (JSON or key=value lines)
-rusteron sessions                                      # Lists active open superpositions for workspace
-rusteron crystallize <id> [--collapse ask|auto|never]  # Gate: H(I) + Pareto + T -> StateNode -> W
-                          [--amend-law]                # Human law change (pre-exec [y/N], forbids auto)
-                          [--actor external|human]
-                          [--allow-secret-receipt]
-rusteron discard <id>                                  # Destroys superposition without touching W
-rusteron gc [--max-age-secs 86400]                     # Reaps stale/orphaned unlocked sessions
-rusteron log [--limit 20]                              # Prints proven StateNode chain from HEAD
+rusteron open [--json]
+rusteron sessions
+rusteron crystallize <id> [--collapse ask|auto|never] [--amend-law]
+rusteron discard <id>
+rusteron gc [--max-age-secs 86400]
+rusteron log [--limit 20]
 rusteron revert [id] [--amend-law] [--collapse ask|never]
-rusteron verify [id]                                   # Cryptographic + isolated CoW T replay proof
+rusteron verify [id] [--allow-unsafe-replay]
 ```
 
-**Exit codes (consistent across all commands):**
-- `0`: Equilibrium / crystallized / reverted / verified / listed cleanly.
-- `1`: Gate rejected (`T` not reduced, Pareto regression, `H(I)` tamper, empty `Δ`, user declined `[N]`, or `verify` mismatch).
-- `2`: Usage/config error, missing/invalid ID or session, dirty workspace (`merkle_hash` mismatch), forbidden `--collapse auto`, secret-receipt block, or `Landlock`/`unshare` isolation failure.
+**Exit codes:** `0` = success/verified/equilibrium; `1` = gate rejected (`T`, Pareto, `H(I)` tamper, empty `Δ`, declined `[N]`, `verify` mismatch/tamper); `2` = invalid usage/config/ID, dirty workspace, forbidden `Auto`/non-interactive law-amend, or isolation failure.
 
 ---
 
-## 6. Hard Acceptance Proofs (All Must Pass Alongside 46 Existing Tests)
+## 5. Acceptance Proofs (All Must Pass Alongside 46 Existing Tests)
 
-1. **Zero Regression:** All 46 existing tests pass unchanged; `cargo clippy --all-targets -- -D warnings` clean; zero new Cargo crates.
-2. **All-or-Nothing Collapse:** Simulated I/O failure on file #2 of a 2-file diff restores file #1's exact bytes and Unix mode; `HEAD` and `objects/` stay clean.
-3. **Unitarity (`revert`):** In a repo with NO `.git/`, `open → edit (incl. binary + executable mode) → crystallize → revert` restores `merkle_hash(W)` and file permissions identically.
-4. **Ruler Freeze (`protect = ["tests/"]`):** Editing `tests/a.rs` fails both `relax` and `crystallize` even at `T' = 0`; `protect = ["tests/**"]` fails config validation (exit `2`, never fails open); `--amend-law --collapse auto` fails exit `2`.
-5. **External Agnosticism & Replay Verification:** Pure shell edit in `$W_PRIME` → `crystallize` → `log` → `verify` passes; tampering `objects/<id>.json` fails `verify` with exit `1`.
-6. **Security Proofs:** Session/node ID path traversal (`../../x`) rejected (exit `2`); crafted `StoredDiff` with `/abs`, `..`, `.git/hooks`, or existing symlink rejected; plaintext secret in `delta` fails closed unless `--allow-secret-receipt`.
+1. **Zero Regression & Self-Hosting:** All 46 existing tests pass unchanged; `cargo clippy --all-targets -- -D warnings` clean; zero new crates; `rusteron status` passes on `/home/null/Documents/rusteron`.
+2. **All-or-Nothing Rollback:** OS write failure on file #2 of a 2-file diff restores file #1's exact bytes and Unix mode; `HEAD` and `objects/` stay clean.
+3. **Unitarity (`revert`):** In a repo with NO `.git/`, `open → edit (binary + chmod +x) → crystallize → revert` restores exact `merkle_hash(W)` and file permissions.
+4. **Ruler Freeze (`protect = ["tests/"]`):** Editing `tests/a.rs` fails both `relax` and `crystallize` even at `T' = 0`; `protect = ["tests/**"]` and `protect = ["./tests/"]` fail config validation (exit `2`); `--amend-law --collapse auto` and `--amend-law --collapse never` (when `rusteron.toml` changed) fail exit `2`.
+5. **Unified `W ⊕ Δ` & Replay Verification:** Editing a gitignored file in `$W_PRIME` cannot spoof `T' = 0`; pure shell edit → `crystallize` → `log` → `verify` passes; tampering `objects/<id>.json` fails `verify` with exit `1`.
+6. **Security Proofs:** Session/node ID traversal (`../../x`) rejected (exit `2`); crafted `WorkspaceDiff` with `/abs`, `..`, `.git/hooks`, or existing symlink rejected; `verify` refuses unsandboxed replay without `--allow-unsafe-replay`.
