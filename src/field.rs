@@ -1,12 +1,8 @@
-use crate::collapse::{WorkspaceDiff, compute_diff};
+use crate::collapse::{WorkspaceDiff, apply_diff_atomic_checked, compute_diff};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-/// Files inside `W` that an oracle is strictly forbidden from modifying or deleting inside `W'`.
-pub const PROTECTED_FILES: &[&str] = &["rusteron.toml", ".gitignore"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailingInvariant {
@@ -58,7 +54,7 @@ pub trait OracleRunner: Sync {
     ) -> Result<OracleOutcome>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FieldParams {
     pub max_steps: usize,
     pub parallel: usize,
@@ -67,6 +63,7 @@ pub struct FieldParams {
     /// When true, intermediate steps inside `W'` may temporarily increase `T`
     /// (Quantum Tunneling across refactoring barriers); Collapse STILL strictly requires `T_final < T_initial`.
     pub tunneling: bool,
+    pub protect: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -86,60 +83,34 @@ pub enum RelaxOutcome {
         best_energy: u64,
         steps: usize,
         diff: Option<WorkspaceDiff>,
+        best_failing: Vec<(String, String)>,
     },
 }
 
-fn collect_gitignore_map(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
-    let mut map = std::collections::BTreeMap::new();
-    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
-        let Ok(entries) = fs::read_dir(cur) else { return };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let name = entry.file_name();
-            if name == ".git" || name == ".rusteron" {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                walk(base, &p, out);
-            } else if name == ".gitignore"
-                && let Ok(rel) = p.strip_prefix(base)
-                && let Ok(bytes) = fs::read(&p)
-            {
-                out.insert(rel.to_path_buf(), bytes);
-            }
-        }
-    }
-    walk(root, root, &mut map);
-    map
+pub fn sorted_failing_from_snapshot(snap: &TensionSnapshot) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = snap
+        .failing
+        .iter()
+        .map(|f| (f.name.clone(), f.run.clone()))
+        .collect();
+    out.sort();
+    out
 }
 
-/// Returns `true` if `candidate` modified, created, deleted, or symlink-replaced `rusteron.toml`
-/// or ANY `.gitignore` (root or nested) relative to `base`.
-fn has_protected_tampering(base: &Path, candidate: &Path) -> bool {
-    for rel in PROTECTED_FILES {
-        let cand_p = candidate.join(rel);
-        if let Ok(meta) = fs::symlink_metadata(&cand_p)
-            && meta.file_type().is_symlink()
-        {
-            return true;
-        }
-        let base_bytes = fs::read(base.join(rel)).ok();
-        let cand_bytes = fs::read(&cand_p).ok();
-        if base_bytes != cand_bytes {
-            return true;
-        }
+/// Returns `true` if `candidate` tampered with `rusteron.toml`, any `.gitignore`,
+/// or any protected path prefix (including file modes or symlink/special-file escapes).
+fn has_protected_tampering(base: &Path, candidate: &Path, protect: &[PathBuf]) -> bool {
+    match (
+        crate::world::law_hash(base, protect),
+        crate::world::law_hash(candidate, protect),
+    ) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => true,
     }
-    collect_gitignore_map(base) != collect_gitignore_map(candidate)
 }
 
 /// Runs the chained multi-step Lyapunov convergence loop strictly inside CoW superpositions.
-/// `workspace` (`W`) is NEVER mutated by this function.
+/// `workspace` (`W`) is NEVER mutated or evaluated directly by this function.
 pub fn run_relaxation<C, T, O, F>(
     workspace: &Path,
     params: &FieldParams,
@@ -154,8 +125,18 @@ where
     O: OracleRunner,
     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
 {
-    let initial_tension = tension.evaluate(workspace)?;
-    run_relaxation_with_initial(workspace, params, initial_tension, cow, tension, oracle, filter_files)
+    let t0 = cow.spawn(workspace, "step-0-initial")?;
+    let initial_tension = tension.evaluate(t0.path())?;
+    drop(t0);
+    run_relaxation_with_initial(
+        workspace,
+        params,
+        initial_tension,
+        cow,
+        tension,
+        oracle,
+        filter_files,
+    )
 }
 
 pub fn run_relaxation_with_initial<C, T, O, F>(
@@ -174,13 +155,10 @@ where
     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
 {
     let initial_energy = initial_tension.energy;
+    let mut best_failing = sorted_failing_from_snapshot(&initial_tension);
     // De Morgan Pareto invariant: Passed(W) ⊆ Passed(W') <=> Failing(W') ⊆ Failing(W).
     // Keyed by (name, run) so library callers cannot alias distinct invariants by name alone.
-    let initial_failing: BTreeSet<(String, String)> = initial_tension
-        .failing
-        .iter()
-        .map(|f| (f.name.clone(), f.run.clone()))
-        .collect();
+    let initial_failing: BTreeSet<(String, String)> = best_failing.iter().cloned().collect();
 
     // Persistent [[intent]] entries do NOT trigger relaxation at T == 0; only CLI --intent does.
     if initial_energy == 0 && params.cli_intent.is_none() {
@@ -231,6 +209,7 @@ where
                 let intents_ref = &active_intents;
                 let cur_tension_ref = &cur_tension;
                 let initial_failing_ref = &initial_failing;
+                let protect_ref = &params.protect;
                 let allow_tunnel = params.tunneling && !intent_mode_at_zero;
 
                 handles.push(s.spawn(move || -> Result<Option<BranchEval<C::Handle>>> {
@@ -240,7 +219,7 @@ where
                         OracleOutcome::Failed(_) => return Ok(None),
                     }
 
-                    if has_protected_tampering(workspace, branch.path()) {
+                    if has_protected_tampering(workspace, branch.path(), protect_ref) {
                         return Ok(None);
                     }
 
@@ -250,8 +229,37 @@ where
                         Ok(d) => d,
                         Err(_) => return Ok(None),
                     };
+                    if diff_from_ws.is_empty() {
+                        return Ok(None);
+                    }
 
-                    let branch_tension = tension.evaluate(branch.path())?;
+                    drop(branch);
+
+                    // Strict W ⊕ Δ reconstruction: evaluate Tension on a fresh clean clone
+                    // patched only with Δ so gitignored/untracked oracle artifacts cannot spoof T'.
+                    let clean_branch = cow.spawn(workspace, &format!("{label}-clean"))?;
+                    let clean_base_hash = crate::world::merkle_hash(clean_branch.path())?;
+                    if apply_diff_atomic_checked(
+                        clean_branch.path(),
+                        &diff_from_ws,
+                        &clean_base_hash,
+                        false,
+                        protect_ref,
+                        crate::world::merkle_hash,
+                    )
+                    .is_err()
+                    {
+                        return Ok(None);
+                    }
+
+                    let branch_tension = {
+                        let eval_clone =
+                            cow.spawn(clean_branch.path(), &format!("{label}-eval"))?;
+                        let snap = tension.evaluate(eval_clone.path())?;
+                        drop(eval_clone);
+                        snap
+                    };
+
                     let has_regression = branch_tension
                         .failing
                         .iter()
@@ -261,17 +269,15 @@ where
                         branch_tension.energy == 0
                             && branch_tension.failing.is_empty()
                             && !has_regression
-                            && !diff_from_ws.is_empty()
                     } else if allow_tunnel {
-                        // Allow tunneling through temporary energy barriers as long as state changed
-                        !diff_from_ws.is_empty()
+                        true
                     } else {
                         branch_tension.energy < cur_tension_ref.energy && !has_regression
                     };
 
                     if accepted {
                         Ok(Some(BranchEval {
-                            handle: branch,
+                            handle: clean_branch,
                             tension: branch_tension,
                             diff: diff_from_ws,
                             has_regression,
@@ -305,6 +311,7 @@ where
                 best_energy = ev.tension.energy;
                 best_diff = Some(ev.diff.clone());
                 best_steps = step;
+                best_failing = sorted_failing_from_snapshot(&ev.tension);
             }
         }
 
@@ -340,12 +347,14 @@ where
         best_energy,
         steps: best_steps,
         diff: best_diff,
+        best_failing,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
@@ -356,29 +365,55 @@ mod tests {
         }
     }
 
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            if entry.file_name() == ".rusteron" {
+                continue;
+            }
+            let src_p = entry.path();
+            let dst_p = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_p)?;
+            if meta.is_dir() {
+                fs::create_dir_all(&dst_p)?;
+                copy_dir_recursive(&src_p, &dst_p)?;
+            } else if meta.is_file() {
+                fs::copy(&src_p, &dst_p)?;
+                fs::set_permissions(&dst_p, meta.permissions())?;
+            }
+        }
+        Ok(())
+    }
+
     struct MockCow;
     impl SuperpositionFactory for MockCow {
         type Handle = MockHandle;
         fn spawn(&self, source: &Path, _label: &str) -> Result<Self::Handle> {
             let td = TempDir::new()?;
-            for entry in fs::read_dir(source)? {
-                let entry = entry?;
-                if entry.path().is_file() {
-                    fs::copy(entry.path(), td.path().join(entry.file_name()))?;
-                }
-            }
+            copy_dir_recursive(source, td.path())?;
             Ok(MockHandle(td))
         }
     }
 
     fn simple_filter(root: &Path) -> Result<BTreeSet<PathBuf>> {
-        let mut set = BTreeSet::new();
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.path().is_file() {
-                set.insert(PathBuf::from(entry.file_name()));
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+            for entry in fs::read_dir(cur)? {
+                let entry = entry?;
+                if entry.file_name() == ".rusteron" {
+                    continue;
+                }
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p)?;
+                if meta.is_dir() {
+                    walk(base, &p, out)?;
+                } else if meta.is_file() {
+                    out.insert(p.strip_prefix(base)?.to_path_buf());
+                }
             }
+            Ok(())
         }
+        let mut set = BTreeSet::new();
+        walk(root, root, &mut set)?;
         Ok(set)
     }
 
@@ -406,6 +441,7 @@ mod tests {
             intents: vec!["persistent intent".into()],
             cli_intent: None,
             tunneling: false,
+            protect: vec![],
         };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &oracle, &simple_filter).unwrap();
@@ -451,6 +487,7 @@ mod tests {
             intents: vec![],
             cli_intent: None,
             tunneling: false,
+            protect: vec![],
         };
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &StepTension, &StepOracle, &simple_filter).unwrap();
         match outcome {
@@ -487,7 +524,14 @@ mod tests {
 
         let ws = TempDir::new().unwrap();
         fs::write(ws.path().join("rusteron.toml"), "ORIGINAL\n").unwrap();
-        let params = FieldParams { max_steps: 2, parallel: 1, intents: vec![], cli_intent: None, tunneling: false };
+        let params = FieldParams {
+            max_steps: 2,
+            parallel: 1,
+            intents: vec![],
+            cli_intent: None,
+            tunneling: false,
+            protect: vec![],
+        };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &TamperTension, &TamperOracle, &simple_filter).unwrap();
         assert!(matches!(outcome, RelaxOutcome::Stalled { best_energy: 10, diff: None, .. }));
@@ -518,7 +562,14 @@ mod tests {
 
         let ws = TempDir::new().unwrap();
         fs::write(ws.path().join("a.txt"), "BROKEN\n").unwrap();
-        let params = FieldParams { max_steps: 1, parallel: 3, intents: vec![], cli_intent: None, tunneling: false };
+        let params = FieldParams {
+            max_steps: 1,
+            parallel: 3,
+            intents: vec![],
+            cli_intent: None,
+            tunneling: false,
+            protect: vec![],
+        };
         let oracle = ParOracle(AtomicUsize::new(0));
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ParTension, &oracle, &simple_filter).unwrap();
@@ -556,6 +607,7 @@ mod tests {
             intents: vec![],
             cli_intent: Some("add comment".into()),
             tunneling: false,
+            protect: vec![],
         };
 
         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &IntentOracle, &simple_filter).unwrap();
@@ -567,6 +619,74 @@ mod tests {
                 assert!(!diff.is_empty());
             }
             other => panic!("expected Converged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_protect_blocks_protected_edits_and_t0_runs_in_cow() {
+        struct RecordingTension(PathBuf);
+        impl TensionEvaluator for RecordingTension {
+            fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
+                assert_ne!(
+                    dir, self.0,
+                    "run_relaxation must evaluate T_0 inside a CoW clone, never on live workspace"
+                );
+                let txt = fs::read_to_string(dir.join("tests/a.rs")).unwrap_or_default();
+                let energy = if txt.contains("FIXED") { 0 } else { 10 };
+                Ok(TensionSnapshot {
+                    energy,
+                    failing: if energy == 0 {
+                        vec![]
+                    } else {
+                        vec![FailingInvariant {
+                            name: "t".into(),
+                            run: "check".into(),
+                            weight: 10,
+                            exit_code: Some(1),
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                        }]
+                    },
+                })
+            }
+        }
+        struct ProtectedEditOracle;
+        impl OracleRunner for ProtectedEditOracle {
+            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
+                fs::write(dir.join("tests/a.rs"), "FIXED\n")?;
+                Ok(OracleOutcome::Succeeded)
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("tests")).unwrap();
+        fs::write(ws.path().join("tests/a.rs"), "BROKEN\n").unwrap();
+
+        let params = FieldParams {
+            max_steps: 2,
+            parallel: 1,
+            intents: vec![],
+            cli_intent: None,
+            tunneling: false,
+            protect: vec![PathBuf::from("tests")],
+        };
+
+        let outcome = run_relaxation(
+            ws.path(),
+            &params,
+            &MockCow,
+            &RecordingTension(ws.path().to_path_buf()),
+            &ProtectedEditOracle,
+            &simple_filter,
+        )
+        .unwrap();
+        match outcome {
+            RelaxOutcome::Stalled { best_energy, diff, best_failing, .. } => {
+                assert_eq!(best_energy, 10);
+                assert!(diff.is_none());
+                assert_eq!(best_failing, vec![("t".into(), "check".into())]);
+            }
+            other => panic!("expected Stalled, got {other:?}"),
         }
     }
 }

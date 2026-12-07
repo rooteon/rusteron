@@ -1,13 +1,13 @@
 use crate::collapse::CollapseMode;
 use crate::oracle::{AgyOracle, AgyPatchOracle, AnyOracle, CmdOracle, PatchCmdOracle};
 use crate::tension::{InvariantSpec, TensionIsolation};
+use crate::world::{normalize_protect_pattern, read_regular_file_strict};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const CONFIG_FILE_NAME: &str = "rusteron.toml";
+pub use crate::world::CONFIG_FILE_NAME;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OracleConfig {
@@ -56,6 +56,16 @@ fn default_timeout_secs() -> u64 {
     120
 }
 
+fn deserialize_protect<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|s| normalize_protect_pattern(&s).map_err(serde::de::Error::custom))
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldConfig {
     #[serde(default = "default_max_steps")]
@@ -66,6 +76,8 @@ pub struct FieldConfig {
     pub collapse: CollapseMode,
     #[serde(default)]
     pub tunneling: bool,
+    #[serde(default, deserialize_with = "deserialize_protect")]
+    pub protect: Vec<PathBuf>,
 }
 
 impl Default for FieldConfig {
@@ -75,6 +87,7 @@ impl Default for FieldConfig {
             parallel: default_parallel(),
             collapse: default_collapse(),
             tunneling: false,
+            protect: Vec::new(),
         }
     }
 }
@@ -114,8 +127,9 @@ pub struct RusteronConfig {
 impl RusteronConfig {
     pub fn load(workspace: &Path) -> Result<Self> {
         let path = workspace.join(CONFIG_FILE_NAME);
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let (_meta, bytes) = read_regular_file_strict(&path)?;
+        let raw = String::from_utf8(bytes)
+            .with_context(|| format!("{} must be valid UTF-8", path.display()))?;
         Self::parse(&raw)
     }
 
@@ -131,6 +145,19 @@ impl RusteronConfig {
         }
         if self.field.parallel == 0 || self.field.parallel > 4 {
             bail!("field.parallel must be in 1..=4");
+        }
+        for pat in &self.field.protect {
+            let raw = pat.to_str().ok_or_else(|| {
+                anyhow::anyhow!("non-UTF-8 path in field.protect: {}", pat.display())
+            })?;
+            let normalized = normalize_protect_pattern(raw)?;
+            if normalized.as_os_str() != pat.as_os_str() {
+                bail!(
+                    "unnormalized pattern `{}` in field.protect (expected `{}`)",
+                    pat.display(),
+                    normalized.display()
+                );
+            }
         }
         let mut seen_names = std::collections::BTreeSet::new();
         for inv in &self.invariant {
@@ -243,6 +270,12 @@ weight = 10
 "#
     };
 
+    let tension_block = if cfg!(target_os = "linux") {
+        "[tension]\noffline = true\nsandbox = true\n\n"
+    } else {
+        ""
+    };
+
     format!(
         r#"[oracle]
 kind = "agy"
@@ -254,13 +287,14 @@ max_steps = 5
 parallel = 1
 collapse = "ask"
 
-{invariants}"#
+{tension_block}{invariants}"#
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn test_parses_valid_rusteron_toml_and_defaults() {
@@ -296,5 +330,117 @@ run = "true"
         assert!(
             RusteronConfig::parse("[oracle]\nkind = \"cmd\"\ncommand = \"\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn test_field_protect_normalizes_and_rejects_invalid_patterns() {
+        let cfg = RusteronConfig::parse(
+            r#"
+[field]
+protect = ["tests/", "src/lib.rs"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.field.protect,
+            vec![PathBuf::from("tests"), PathBuf::from("src/lib.rs")]
+        );
+        assert_eq!(
+            cfg.field.protect[0].as_os_str(),
+            Path::new("tests").as_os_str()
+        );
+
+        assert!(FieldConfig::default().protect.is_empty());
+
+        for bad in [
+            "tests/**",
+            "./tests/",
+            "../x",
+            "/abs",
+            "",
+            "tests//a",
+            "tests/.",
+            "tests\\a",
+        ] {
+            let toml = format!("[field]\nprotect = [{bad:?}]\n");
+            assert!(
+                RusteronConfig::parse(&toml).is_err(),
+                "expected parse rejection for protect pattern `{bad}`"
+            );
+        }
+
+        let mut manual = RusteronConfig::default();
+        manual.field.protect = vec![PathBuf::from("tests/**")];
+        assert!(manual.validate().is_err());
+        manual.field.protect = vec![PathBuf::from("./tests/")];
+        assert!(manual.validate().is_err());
+        manual.field.protect = vec![PathBuf::from("tests/")];
+        assert!(manual.validate().is_err());
+        manual.field.protect = vec![PathBuf::from("tests/unit/")];
+        assert!(manual.validate().is_err());
+        manual.field.protect = vec![PathBuf::from("")];
+        assert!(manual.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_config_load_rejects_symlink_directory_and_fifo() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let ok_dir = TempDir::new().unwrap();
+        fs::write(ok_dir.path().join("rusteron.toml"), "[field]\n").unwrap();
+        assert!(RusteronConfig::load(ok_dir.path()).is_ok());
+
+        // Symlink to valid file must be rejected
+        let sym_dir = TempDir::new().unwrap();
+        fs::write(sym_dir.path().join("real.toml"), "[field]\n").unwrap();
+        symlink(
+            sym_dir.path().join("real.toml"),
+            sym_dir.path().join("rusteron.toml"),
+        )
+        .unwrap();
+        assert!(RusteronConfig::load(sym_dir.path()).is_err());
+
+        // Symlink to /dev/zero must fail immediately without OOM
+        let zero_dir = TempDir::new().unwrap();
+        symlink("/dev/zero", zero_dir.path().join("rusteron.toml")).unwrap();
+        assert!(RusteronConfig::load(zero_dir.path()).is_err());
+
+        // Directory named rusteron.toml must be rejected
+        let dir_toml = TempDir::new().unwrap();
+        fs::create_dir_all(dir_toml.path().join("rusteron.toml")).unwrap();
+        assert!(RusteronConfig::load(dir_toml.path()).is_err());
+
+        // FIFO named rusteron.toml must fail immediately without blocking
+        let fifo_dir = TempDir::new().unwrap();
+        let st = Command::new("mkfifo")
+            .arg(fifo_dir.path().join("rusteron.toml"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(RusteronConfig::load(fifo_dir.path()).is_err());
+
+        // Non-UTF-8 rusteron.toml must fail cleanly
+        let utf8_dir = TempDir::new().unwrap();
+        fs::write(utf8_dir.path().join("rusteron.toml"), b"\xff\xfe").unwrap();
+        assert!(RusteronConfig::load(utf8_dir.path()).is_err());
+    }
+
+    #[test]
+    fn test_generate_starter_config_emits_linux_tension_isolation() {
+        let dir = TempDir::new().unwrap();
+        let raw = generate_starter_config(dir.path());
+        let cfg = RusteronConfig::parse(&raw).unwrap();
+
+        if cfg!(target_os = "linux") {
+            assert!(raw.contains("[tension]\noffline = true\nsandbox = true"));
+            assert!(cfg.tension.offline);
+            assert!(cfg.tension.sandbox);
+        } else {
+            assert!(!cfg.tension.offline);
+            assert!(!cfg.tension.sandbox);
+        }
     }
 }
