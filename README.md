@@ -1,117 +1,86 @@
 # rusteron
 
-> **Equilibrium Field Kernel for Workspaces.**  
-> *Read backwards — starting from the invariant that holds at the end, back to how it begins.*
+> **Sovereign Proof-Carrying Reality Kernel for Workspaces.**  
+> *Read backwards — from the invariant that holds at the end to how transitions are admitted.*
 
 ---
 
-## 1. The Invariant (What Is True at Equilibrium)
+## 1. The Sovereign Law ($L_0$ — Conservation of Reality)
 
-When `rusteron` finishes, **one law holds**:
+`git` is a passive byte ledger: it commits broken builds, deleted tests, and tampered configs without verifying reality. `rusteron` stands above version control as a **self-contained, deterministic physical law** over any workspace (with zero `.git/` requirement):
 
-$$(T(W_{\text{after}}, I) < T(W_{\text{before}}, I) \;\land\; \text{Passed}(W_{\text{before}}) \subseteq \text{Passed}(W_{\text{after}})) \quad \text{or} \quad W_{\text{after}} \equiv W_{\text{before}}$$
-
-Live workspace `W` is **never** mutated by a crashing oracle, a reward-hacking test edit, a symlink escape, or a side-effect written by `cargo test` / `build.rs`.
-
-### Hermetic Capability Separation (`v0.3`)
-
-No single phase ever holds **Network + Code Execution** at the same time:
-
-| Phase | Network | Disk Read | Disk Write | Code Exec | Output |
-|---|:---:|:---:|:---:|:---:|---|
-| **Oracle (`mode = "patch"`)** | Yes (LLM API) | No (empty dir; redacted `Projection` on `stdin`) | No | No | Validated JSON `Patch` |
-| **Tension (`offline + sandbox`)** | No (`unshare -rn`) | Yes (RO `/`) | Only `W'` + `W'/.rusteron-tmp` (Linux `Landlock`) | Yes | `T: u64` + 4 KB tail (`W'` dropped) |
-| **Collapse** | No | `W` | Only `W` (atomic rename, iff `T_final < T_initial` & `merkle_hash(W)` unchanged) | No | Next `W` |
-
----
-
-## 2. Verified Guarantees (46/46 Passing Proofs)
-
-Not promises — executable black-box theorems in `tests/`:
-
-- **Zero-Damage CoW Superposition** ([equilibrium_proof.rs](tests/equilibrium_proof.rs)): Every candidate runs in a pure-Rust `reflink-copy` clone (`~/.cache/rusteron/runs/...` on same `st_dev` for instant Btrfs/APFS/ReFS zero-copy). Even initial `T_0` runs inside a CoW snapshot.
-- **Quantum Tunneling** ([v02_symmetry_proof.rs](tests/v02_symmetry_proof.rs)): With `tunneling = true`, intermediate steps inside `W'` may cross temporary energy barriers (`T: 10 -> 20 -> 0`); the Collapse Gate still strictly enforces `T_final < T_initial`.
-- **Zero-Disk Patch Oracle & Secret Redaction** ([v02_symmetry_proof.rs](tests/v02_symmetry_proof.rs)): `mode = "patch"` runs the oracle in an empty temporary directory, redacts secrets (`API_KEY=`, `TOKEN=`, `sk-`, `gho_`, `AKIA`, etc.) from `Projection`, and rejects `..`, `.git`, `.gitignore`, and `rusteron.toml` mutations.
-- **Kernel Isolation** ([v03_hermetic_proof.rs](tests/v03_hermetic_proof.rs)): `offline = true` isolates network via `unshare -rn` with ephemeral `TMPDIR`; `sandbox = true` enforces Linux `Landlock` (`EACCES` on any write outside `W'`).
-- **Antigravity Stop-Hook Membrane** ([receptor_proof.rs](tests/receptor_proof.rs)): `rusteron hook-stop` is silent (`{}`) when no `rusteron.toml` exists or `T == 0`, and blocks stop (`{"decision": "continue"}`) whenever `T > 0`.
+1. **World $\perp$ Law Separation ($W \perp L$):**
+   - `merkle_hash(W)` hashes tracked workspace files, symlinks, and Unix permissions (`& 0o777`).
+   - `law_hash(L)` separately domain-hashes `TOML` (`rusteron.toml`), `IGN` (every active `.gitignore`), and `PROT` (`[field].protect` prefixes such as `tests/`).
+   - No transition can weaken invariants or hide failing files behind `.gitignore` without explicit `--amend-law`, no `--collapse auto`, and explicit pre-execution confirmation before running modified commands.
+2. **De Morgan Pareto & Lyapunov Gate:**
+   $$\text{Passed}(W_{\text{before}}) \subseteq \text{Passed}(W_{\text{after}}) \;\land\; \Bigl(T_{\text{after}} < T_{\text{before}} \;\lor\; (0 \to 0 \text{ human-gated}) \;\lor\; \text{explicit law amendment}\Bigr)$$
+3. **Universal Hermetic CoW Probes ($W \oplus \Delta$):**
+   - `status`, `crystallize`, and `verify` **never** execute invariants against live workspace `W` or `.rusteron/`.
+   - Every evaluation runs inside a disposable `reflink-copy` CoW clone (`XDG_CACHE_HOME/rusteron/...`) with optional Linux network namespace isolation (`unshare -rn`) and kernel `Landlock` ABI V3 write confinement (`FullyEnforced`).
+4. **Content-Addressed Object Store & Crash-Atomic WAL (`.rusteron/`):**
+   - Immutable BLAKE3 blobs (`.rusteron/objects/blobs/<hash>`), sealed transition receipts (`.rusteron/objects/nodes/<id>.json`), and a write-ahead journal (`.rusteron/JOURNAL`) guarantee deterministic recovery if interrupted mid-collapse.
+   - `rusteron verify` reconstructs historical trees backward via $\Delta^{-1}$, proves forward unitarity (`compute_diff(W_before, W_after) == delta`), and empirically replays invariants under hermetic isolation.
 
 ---
 
-## 3. Enter the Field (Usage)
+## 2. Usage
 
 ```bash
 # Install binary
 cargo install --path .
-# (or from GitHub)
-cargo install --git https://github.com/rooteon/rusteron
 
-# In any workspace
-rusteron init                         # Auto-detects Cargo / npm / pytest -> rusteron.toml
-rusteron status                       # blake3 Merkle hash of W + T(W, I); exits 0 iff T == 0
+# Initialize & inspect workspace equilibrium (never creates .rusteron/)
+rusteron init                         # Generates starter rusteron.toml
+rusteron status [--json]              # Computes W, L, and T(W, L) in CoW probe; exits 0 iff T == 0
 
-# Manual / Interactive / Automatic Collapse Modes
-rusteron relax --collapse never       # Dry-run inside CoW; print diff without touching W
-rusteron relax --collapse ask         # Interactive: show diff + prompt [y/N] before atomic collapse
-rusteron relax --collapse auto        # Automatic collapse (only when T strictly decreases)
-rusteron relax --parallel 2           # Race 2 isolated CoW branches; pick lowest T + smallest diff
+# Isolated CoW session -> Crystallize -> Verify -> Revert
+rusteron open [--json]                # Clones W into isolated CoW session worktree
+rusteron sessions [--json]            # Lists active CoW sessions for current workspace
+rusteron crystallize <id>             # Evaluates W + Δ in probe, checks Pareto/Law, commits StateNode
+  [--collapse ask|auto|never]         #   ask (default), auto (only strict T decrease), never (dry-run)
+  [--amend-law]                       #   required if rusteron.toml, .gitignore, or protect changed
+  [-m|--message "..."]                #   optional transition message sealed into StateNode ID
+rusteron discard <id>                 # Discards CoW session without touching W
 
-# Intent on Equilibrium (T: 0 -> 0; requires human --collapse ask or dry-run --collapse never)
-rusteron relax --intent "Add median() with unit tests" --collapse ask
+# Auditable Proof Chain & Unitary Time-Travel
+rusteron log [--limit 20] [--json]    # Walks verified HEAD chain
+rusteron show [id] [--json]           # Displays sealed StateNode receipt + unified diff
+rusteron verify [id]                  # Backward unitary reconstruction + hermetic T replay
+  [--allow-unsafe-replay]             #   required when replaying configs without offline+sandbox
+rusteron revert [id]                  # HEAD-only unitary rollback verifying on-disk post-images
+  [--amend-law] [--collapse ask|never]
 
-# Continuous Self-Healing Field
-rusteron watch --collapse ask         # Watch workspace; prompt [y/N] whenever T(W, I) > 0
-rusteron watch --collapse auto        # Fully automatic self-healing loop on save
+# Recovery & Garbage Collection
+rusteron gc [--max-age-secs 86400]    # Recovers WAL journal, reaps stale sessions/runs & orphaned objects
 ```
 
-### Antigravity CLI (`agy`) Receptor Plugin
-
-`rusteron` is a standalone workspace layer (like `git`), with a thin receptor for `agy`:
-
-```bash
-agy plugin install https://github.com/rooteon/rusteron
-```
-
-- Installs `hooks.json` (`Stop` -> `rusteron hook-stop`) and `skills/rusteron/SKILL.md`.
-- Zero noise in repos without `rusteron.toml` or at `T == 0`; enforces equilibrium whenever `T > 0`.
+### Exit Codes
+- `0` — Equilibrium (`T == 0`), transition committed/reverted/verified, or dry-run accepted.
+- `1` — Gate rejected (`T > 0`, Pareto regression, un-amended law change, empty diff, declined `[N]`, or `TAMPERED` receipt/blob/post-image).
+- `2` — Invalid CLI/config/ID, dirty workspace, missing `HEAD`, unreachable target, or hermetic isolation preflight failure.
 
 ---
 
-## 4. Configuration (`rusteron.toml`)
+## 3. Configuration (`rusteron.toml`)
 
 ```toml
-[oracle]
-kind = "agy"                # "agy" | "cmd"
-mode = "direct"             # "direct" | "patch" (zero-disk JSON patch)
-args = ["--mode", "accept-edits", "--disable-slash-commands"]
-timeout_secs = 120
-
 [tension]
 offline = true              # Linux unshare -rn network isolation
-sandbox = true              # Linux Landlock write-gate (W' only)
+sandbox = true              # Linux Landlock ABI V3 write-gate (W' only)
+timeout_secs = 120          # Per-invariant command timeout
 
 [field]
-max_steps = 5
-parallel = 1                # 1..=4 concurrent CoW branches
 collapse = "ask"            # "ask" | "auto" | "never"
-tunneling = true            # Allow temporary T increase inside W'; gate only at Collapse
+protect = ["tests/"]        # Component prefixes frozen as part of Law L
 
 [[invariant]]
 name = "cargo-check"
-kind = "command"
-run = "cargo check --quiet"
+run = "cargo check --offline --quiet"
 weight = 10
 
 [[invariant]]
 name = "cargo-test"
-kind = "command"
-run = "cargo test --quiet"
+run = "cargo test --offline --quiet"
 weight = 10
 ```
-
----
-
-## 5. Origin & Honest Boundaries
-
-`rusteron` was constructed in **reverse time** (Backwards Induction): final black-box equilibrium proofs were written first, and each inner layer (`collapse` <- `field` <- `oracle` <- `tension`/`cow` <- `world`/`config`/`main`) was synthesized strictly as the weakest precondition of the layer above it.
-
-**Honest boundary:** `rusteron` measures objective, executable invariants (compilers, tests, linters, schemas). Subjective taste (UI aesthetics, naming, architecture) is intentionally **not** delegated to an LLM judge — it remains with the human at the `[y/N]` Collapse Gate.

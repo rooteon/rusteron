@@ -1,23 +1,18 @@
-#[cfg(unix)]
-use crate::collapse::dirfd::{
-    OpenedEntry, open_dir_component, open_entry_at, open_root_dir, os_str_to_cstr,
+use crate::sys::{
+    current_uid, ensure_private_dir_0700, verify_private_dir_meta,
 };
-use crate::field::{SuperpositionFactory, SuperpositionHandle};
 #[cfg(any(target_os = "macos", target_os = "ios", not(unix)))]
-use crate::world::open_regular_file_no_follow;
+use crate::sys::open_regular_file_no_follow;
 #[cfg(unix)]
-use crate::world::unix_open_flags;
-use crate::world::{
-    current_uid, ensure_private_dir_0700, is_rusteron_dir_name, verify_private_dir_meta,
-};
+use crate::sys::{DirHandle, LeafStat};
+use crate::world::is_rusteron_dir_name;
 use anyhow::{Context, Result, bail};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::ErrorKind;
-#[cfg(unix)]
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,12 +44,6 @@ pub struct SuperpositionGuard {
 
 impl SuperpositionGuard {
     pub fn path(&self) -> &Path {
-        &self.branch_dir
-    }
-}
-
-impl SuperpositionHandle for SuperpositionGuard {
-    fn path(&self) -> &Path {
         &self.branch_dir
     }
 }
@@ -710,19 +699,78 @@ fn open_new_dst_file(dst_path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600)
-        .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_CLOEXEC);
+    {
+        use rustix::fs::OFlags;
+        opts.mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
+    }
     opts.open(dst_path)
         .with_context(|| format!("creating clone destination {}", dst_path.display()))
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+static REFLINK_SUPPORT: OnceLock<Mutex<BTreeMap<(u64, u64), bool>>> = OnceLock::new();
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+fn should_try_reflink(src_dev: u64, dst_dev: u64) -> bool {
+    let cache = REFLINK_SUPPORT.get_or_init(|| Mutex::new(BTreeMap::new()));
+    cache
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(src_dev, dst_dev)).copied())
+        .unwrap_or(true)
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+fn record_reflink_outcome(src_dev: u64, dst_dev: u64, err: Option<&std::io::Error>) {
+    let Some(err) = err else {
+        let cache = REFLINK_SUPPORT.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(mut map) = cache.lock() {
+            map.insert((src_dev, dst_dev), true);
+        }
+        return;
+    };
+    let unsupported = matches!(err.kind(), ErrorKind::Unsupported)
+        || err.raw_os_error().is_some_and(|code| {
+            matches!(
+                rustix::io::Errno::from_raw_os_error(code),
+                rustix::io::Errno::OPNOTSUPP
+                    | rustix::io::Errno::XDEV
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::INVAL
+            )
+        });
+    if unsupported {
+        let cache = REFLINK_SUPPORT.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(mut map) = cache.lock() {
+            map.insert((src_dev, dst_dev), false);
+        }
+    }
+}
+
 fn clone_regular_file_fd(
     src_file: &mut File,
+    src_dev: u64,
     src_path: &Path,
     dst_path: &Path,
     perms: fs::Permissions,
     modified: Option<SystemTime>,
 ) -> Result<()> {
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    )))]
+    let _ = src_dev;
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         match reflink_copy::reflink_file_to_path(src_file, dst_path) {
@@ -761,7 +809,23 @@ fn clone_regular_file_fd(
             any(target_os = "linux", target_os = "android"),
             not(any(target_arch = "sparc", target_arch = "sparc64"))
         ))]
-        let reflinked = reflink_copy::reflink_file(src_file, &dst_file).is_ok();
+        let reflinked = {
+            let dst_dev = dst_file.metadata().map(|m| m.dev()).unwrap_or(u64::MAX);
+            if should_try_reflink(src_dev, dst_dev) {
+                match reflink_copy::reflink_file(src_file, &dst_file) {
+                    Ok(()) => {
+                        record_reflink_outcome(src_dev, dst_dev, None);
+                        true
+                    }
+                    Err(e) => {
+                        record_reflink_outcome(src_dev, dst_dev, Some(&e));
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        };
         #[cfg(not(all(
             any(target_os = "linux", target_os = "android"),
             not(any(target_arch = "sparc", target_arch = "sparc64"))
@@ -791,7 +855,7 @@ fn clone_regular_file_fd(
 /// Pure-Rust recursive CoW clone using fd-pinned `reflink_file`/`reflink_file_to_path`
 /// with automatic byte-copy fallback elsewhere; zero shell subprocesses.
 /// Skips ".rusteron" entries (ASCII case-insensitively), clones symlinks non-dereferencing,
-/// and safely skips special files.
+/// and safely skips special files without opening them.
 pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()> {
     if dst.as_os_str().is_empty() {
         bail!("clone destination must not be empty");
@@ -803,7 +867,7 @@ pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()> {
     let canonical_src = fs::canonicalize(src)
         .with_context(|| format!("canonicalizing clone source {}", src.display()))?;
     #[cfg(unix)]
-    let src_root_fd = open_root_dir(&canonical_src)?;
+    let src_root = DirHandle::open_root(&canonical_src)?;
     #[cfg(not(unix))]
     if !fs::metadata(&canonical_src)
         .with_context(|| format!("inspecting clone source {}", canonical_src.display()))?
@@ -857,7 +921,7 @@ pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()> {
 
     #[cfg(unix)]
     {
-        clone_tree_cow_inner(src_root_fd.as_fd(), &canonical_src, &canonical_dst, uid)
+        clone_tree_cow_inner(&src_root, &canonical_src, &canonical_dst, uid)
     }
     #[cfg(not(unix))]
     {
@@ -866,43 +930,15 @@ pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn fd_dir_path(fd: BorrowedFd<'_>) -> PathBuf {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "illumos",
-        target_os = "solaris"
-    ))]
-    {
-        PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        PathBuf::from(format!("/dev/fd/{}", fd.as_raw_fd()))
-    }
-}
-
-#[cfg(unix)]
 fn clone_tree_cow_inner(
-    src_dir_fd: BorrowedFd<'_>,
+    src_dir: &DirHandle,
     src_display: &Path,
     dst: &Path,
     uid: u32,
 ) -> Result<()> {
-    let enum_path = fd_dir_path(src_dir_fd);
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&enum_path)
-        .with_context(|| format!("reading pinned directory {}", src_display.display()))?
-    {
-        names.push(entry?.file_name());
-    }
+    let names = src_dir
+        .read_dir_names()
+        .with_context(|| format!("reading pinned directory {}", src_display.display()))?;
 
     for name in names {
         if is_rusteron_dir_name(&name) {
@@ -910,11 +946,10 @@ fn clone_tree_cow_inner(
         }
         let src_path = src_display.join(&name);
         let dst_path = dst.join(&name);
-        let c_name = os_str_to_cstr(&name)
-            .with_context(|| format!("invalid entry name {}", src_path.display()))?;
 
-        match open_entry_at(src_dir_fd, &c_name)? {
-            OpenedEntry::Symlink(target) => {
+        match src_dir.stat_leaf(&name)? {
+            LeafStat::Symlink => {
+                let target = src_dir.readlink_leaf(&name)?;
                 ensure_dst_absent(&dst_path)?;
                 std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
                     format!(
@@ -924,22 +959,25 @@ fn clone_tree_cow_inner(
                     )
                 })?;
             }
-            OpenedEntry::Dir => {
-                let child_fd = open_dir_component(src_dir_fd, &c_name)
+            LeafStat::Dir { .. } => {
+                let child_dir = src_dir
+                    .open_subdir(&name)
                     .with_context(|| format!("opening source directory {}", src_path.display()))?;
                 ensure_private_dir_0700(&dst_path, uid)?;
-                clone_tree_cow_inner(child_fd.as_fd(), &src_path, &dst_path, uid)?;
+                clone_tree_cow_inner(&child_dir, &src_path, &dst_path, uid)?;
             }
-            OpenedEntry::RegularFile(mut src_file, fd_meta) => {
+            LeafStat::RegularFile { .. } => {
+                let (mut src_file, fd_meta) = src_dir.open_regular_leaf(&name)?;
                 ensure_dst_absent(&dst_path)?;
                 let perms = fs::Permissions::from_mode(fd_meta.mode() & 0o777);
                 let modified = fd_meta.modified().ok();
-                clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms, modified)?;
+                let src_dev = fd_meta.dev();
+                clone_regular_file_fd(&mut src_file, src_dev, &src_path, &dst_path, perms, modified)?;
             }
-            OpenedEntry::Special => {
+            LeafStat::Special => {
                 // Special files (FIFOs, sockets, devices) are safely skipped without opening.
             }
-            OpenedEntry::NotFound => {
+            LeafStat::NotFound => {
                 bail!("source entry {} vanished during clone", src_path.display());
             }
         }
@@ -970,13 +1008,13 @@ fn clone_tree_cow_inner(src: &Path, dst: &Path, uid: u32) -> Result<()> {
             let (mut src_file, fd_meta) = open_regular_file_no_follow(&src_path)?;
             let perms = fd_meta.permissions();
             let modified = fd_meta.modified().ok();
-            clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms, modified)?;
+            clone_regular_file_fd(&mut src_file, 0, &src_path, &dst_path, perms, modified)?;
         }
     }
     Ok(())
 }
 
-const MAX_BRANCH_LOCK_ATTEMPTS: usize = 64;
+const MAX_BRANCH_LOCK_ATTEMPTS: usize = 256;
 
 fn is_not_found_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -1002,8 +1040,11 @@ fn open_and_lock_branch(lock_path: &Path) -> Result<Option<File>> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
-    opts.mode(0o600)
-        .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK);
+    {
+        use rustix::fs::OFlags;
+        opts.mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
 
     let file = match opts.open(lock_path) {
         Ok(f) => f,
@@ -1060,7 +1101,11 @@ fn acquire_branch_lock(
             .and_then(|_| ensure_private_dir_0700(run_dir, uid));
         if let Err(err) = dir_res {
             if is_not_found_error(&err) && has_more_attempts {
-                std::thread::yield_now();
+                if attempt >= 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             return Err(err);
@@ -1069,7 +1114,11 @@ fn acquire_branch_lock(
         match open_and_lock_branch(lock_path) {
             Ok(Some(f)) => return Ok(f),
             Ok(None) if has_more_attempts => {
-                std::thread::yield_now();
+                if attempt >= 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             Ok(None) => {
@@ -1080,7 +1129,11 @@ fn acquire_branch_lock(
                 );
             }
             Err(err) if is_not_found_error(&err) && has_more_attempts => {
-                std::thread::yield_now();
+                if attempt >= 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             Err(err) => {
@@ -1183,19 +1236,6 @@ pub fn create_superposition(
         lock_path,
         _lock: lock,
     })
-}
-
-pub struct CowSuperpositionFactory {
-    pub ws_hash: String,
-    pub run_id: String,
-}
-
-impl SuperpositionFactory for CowSuperpositionFactory {
-    type Handle = SuperpositionGuard;
-
-    fn spawn(&self, source: &Path, label: &str) -> Result<Self::Handle> {
-        create_superposition(source, &self.ws_hash, &self.run_id, label)
-    }
 }
 
 #[cfg(test)]
@@ -1807,8 +1847,8 @@ mod tests {
             .join(format!("rusteron-{}", current_uid()))
             .join("runs");
 
-        assert_ne!(unix_open_flags::O_NOFOLLOW, 0);
-        assert_ne!(unix_open_flags::O_NONBLOCK, 0);
+        assert_ne!(rustix::fs::OFlags::NOFOLLOW.bits(), 0);
+        assert_ne!(rustix::fs::OFlags::NONBLOCK.bits(), 0);
 
         // 0755 or 0777 XDG rusteron dir must be rejected and fall back to 0700 temp
         for bad_mode in [0o755, 0o777] {

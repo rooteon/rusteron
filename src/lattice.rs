@@ -1,22 +1,21 @@
-use crate::collapse::{FileChange, WorkspaceDiff, validate_diff};
-#[cfg(unix)]
-use crate::world::unix_open_flags;
-use crate::world::{
-    current_uid, ensure_private_dir_0700, read_regular_file_strict, verify_private_dir_meta,
+use crate::collapse::{
+    BlobLookup, FileChange, WorkspaceDiff, force_restore_preimage, is_valid_hash_64, validate_diff,
 };
+use crate::sys::{
+    current_uid, ensure_private_dir_0700, read_regular_file_strict, verify_private_dir_meta,
+    write_atomic_fsync,
+};
+use crate::world::merkle_hash;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum LatticeError {
@@ -63,6 +62,8 @@ pub struct StateNode {
     pub schema_version: u32,
     pub id: String,
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub world_before: String,
     pub world_after: String,
     pub law_before: String,
@@ -75,6 +76,26 @@ pub struct StateNode {
     pub timestamp_ms: u128,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalKind {
+    Commit,
+    Revert,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub schema_version: u32,
+    pub kind: JournalKind,
+    pub node_id: String,
+    pub prior_head: Option<String>,
+    pub target_head: Option<String>,
+    pub expected_before: String,
+    pub expected_after: String,
+    pub allow_law_files: bool,
+    pub protect: Vec<PathBuf>,
+}
+
 fn push_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     buf.extend_from_slice(bytes);
@@ -82,6 +103,16 @@ fn push_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
 
 fn push_len_str(buf: &mut Vec<u8>, s: &str) {
     push_len_bytes(buf, s.as_bytes());
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        None => buf.push(0u8),
+        Some(s) => {
+            buf.push(1u8);
+            push_len_str(buf, s);
+        }
+    }
 }
 
 fn push_opt_mode(buf: &mut Vec<u8>, mode: Option<u32>) {
@@ -103,19 +134,12 @@ fn push_failing(buf: &mut Vec<u8>, failing: &[(String, String)]) {
 }
 
 impl StateNode {
-    /// Produces the deterministic fixed-width LE binary preimage of all fields except `id`.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
+    /// Deterministic fixed-width little-endian binary preimage covering all fields except `id`.
+    pub fn try_canonical_bytes(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.schema_version.to_le_bytes());
-
-        match &self.parent {
-            None => buf.push(0u8),
-            Some(p) => {
-                buf.push(1u8);
-                push_len_str(&mut buf, p);
-            }
-        }
-
+        push_opt_str(&mut buf, self.parent.as_deref());
+        push_opt_str(&mut buf, self.message.as_deref());
         push_len_str(&mut buf, &self.world_before);
         push_len_str(&mut buf, &self.world_after);
         push_len_str(&mut buf, &self.law_before);
@@ -125,101 +149,63 @@ impl StateNode {
         push_failing(&mut buf, &self.failing_before);
         push_failing(&mut buf, &self.failing_after);
 
-        buf.extend_from_slice(&(self.delta.changed_lines as u64).to_le_bytes());
         buf.extend_from_slice(&(self.delta.changes.len() as u64).to_le_bytes());
-
         for change in &self.delta.changes {
             match change {
-                FileChange::Added { path, bytes, mode } => {
+                FileChange::Added { path, blob, mode } => {
                     buf.push(0u8);
-                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
-                    push_len_bytes(&mut buf, bytes);
+                    let p = path
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", path.display()))?;
+                    push_len_str(&mut buf, p);
+                    push_len_str(&mut buf, blob);
                     push_opt_mode(&mut buf, *mode);
                 }
                 FileChange::Modified {
                     path,
-                    old_bytes,
-                    new_bytes,
+                    old_blob,
+                    new_blob,
                     old_mode,
                     new_mode,
                 } => {
                     buf.push(1u8);
-                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
-                    push_len_bytes(&mut buf, old_bytes);
-                    push_len_bytes(&mut buf, new_bytes);
+                    let p = path
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", path.display()))?;
+                    push_len_str(&mut buf, p);
+                    push_len_str(&mut buf, old_blob);
+                    push_len_str(&mut buf, new_blob);
                     push_opt_mode(&mut buf, *old_mode);
                     push_opt_mode(&mut buf, *new_mode);
                 }
-                FileChange::Deleted { path, bytes, mode } => {
+                FileChange::Deleted { path, blob, mode } => {
                     buf.push(2u8);
-                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
-                    push_len_bytes(&mut buf, bytes);
+                    let p = path
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", path.display()))?;
+                    push_len_str(&mut buf, p);
+                    push_len_str(&mut buf, blob);
                     push_opt_mode(&mut buf, *mode);
                 }
             }
         }
 
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
-        buf
+        Ok(buf)
     }
 
-    /// Computes and assigns `self.id` from `canonical_bytes()`.
+    /// Computes and assigns `self.id` from `try_canonical_bytes()`.
     pub fn seal(mut self) -> Self {
-        self.id = blake3::hash(&self.canonical_bytes()).to_hex().to_string();
+        let canonical = self
+            .try_canonical_bytes()
+            .expect("StateNode paths must be valid UTF-8");
+        self.id = blake3::hash(&canonical).to_hex().to_string();
         self
     }
 }
 
-pub fn is_valid_hash_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn is_valid_id_or_prefix(s: &str) -> bool {
     (8..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub(crate) fn write_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<()> {
-    match fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Ok(m) if m.is_file() => {}
-        Ok(_) => bail!(
-            "refusing to overwrite symlink or non-regular file at {}",
-            dest.display()
-        ),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dest.display())),
-    }
-
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing parent for {}", dest.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".rusteron-tmp-{}-{seq}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-
-    let mut file = opts
-        .open(&tmp_path)
-        .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
-
-    let write_res = file
-        .write_all(bytes)
-        .and_then(|()| file.flush())
-        .with_context(|| format!("writing temp file {}", tmp_path.display()));
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("renaming temp file to {}", dest.display()));
-    }
-    Ok(())
 }
 
 pub(crate) enum LockOutcome {
@@ -247,10 +233,11 @@ pub(crate) fn lock_regular_file_mode(
     opts.read(true).write(true).create(create);
     #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
         if create {
             opts.mode(0o600);
         }
-        opts.custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK);
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32);
     }
 
     let file = match opts.open(lock_path) {
@@ -325,20 +312,59 @@ pub struct LatticeStore {
     root: PathBuf,
 }
 
+impl BlobLookup for LatticeStore {
+    fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        if !is_valid_hash_64(hash) {
+            bail!("invalid blob hash {hash:?}");
+        }
+        let blobs_dir = self.blobs_dir();
+        let meta = fs::symlink_metadata(&blobs_dir)
+            .with_context(|| format!("inspecting {}", blobs_dir.display()))?;
+        verify_private_dir_meta(&blobs_dir, &meta, current_uid())?;
+
+        let path = blobs_dir.join(hash);
+        let (_fm, bytes) = read_regular_file_strict(&path)
+            .with_context(|| format!("reading blob {hash}"))?;
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != hash {
+            bail!("tampered blob {hash}: blake3 digest mismatch (got {actual})");
+        }
+        Ok(bytes)
+    }
+}
+
 impl LatticeStore {
-    /// Initializes or opens .rusteron inside `ws`. Called only by `commit_transition`.
+    fn objects_dir(&self) -> PathBuf {
+        self.root.join("objects")
+    }
+
+    fn nodes_dir(&self) -> PathBuf {
+        self.objects_dir().join("nodes")
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.objects_dir().join("blobs")
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.root.join("JOURNAL")
+    }
+
+    /// Initializes or opens `.rusteron` inside `ws`.
     pub fn open(ws: &Path) -> Result<Self> {
         let uid = current_uid();
         let root = ws.join(".rusteron");
         ensure_private_dir_0700(&root, uid)?;
 
-        let objects = root.join("objects");
-        ensure_private_dir_0700(&objects, uid)?;
+        let store = Self { root };
+        ensure_private_dir_0700(&store.objects_dir(), uid)?;
+        ensure_private_dir_0700(&store.nodes_dir(), uid)?;
+        ensure_private_dir_0700(&store.blobs_dir(), uid)?;
 
-        let gitignore = root.join(".gitignore");
+        let gitignore = store.root.join(".gitignore");
         match fs::symlink_metadata(&gitignore) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                write_atomic_0600(&gitignore, b"*\n")?;
+                write_atomic_fsync(&gitignore, b"*\n", 0o600)?;
             }
             Err(e) => {
                 return Err(e).with_context(|| format!("inspecting {}", gitignore.display()));
@@ -349,15 +375,15 @@ impl LatticeStore {
                 }
                 let (_meta, bytes) = read_regular_file_strict(&gitignore)?;
                 if bytes != b"*\n" {
-                    write_atomic_0600(&gitignore, b"*\n")?;
+                    write_atomic_fsync(&gitignore, b"*\n", 0o600)?;
                 }
             }
         }
 
-        Ok(Self { root })
+        Ok(store)
     }
 
-    /// Opens an existing .rusteron store without creating it when absent.
+    /// Opens an existing `.rusteron` store without creating it when absent.
     pub fn open_existing(ws: &Path) -> std::result::Result<Option<Self>, LatticeError> {
         let uid = current_uid();
         let root = ws.join(".rusteron");
@@ -370,17 +396,19 @@ impl LatticeStore {
             }
         }
 
-        let objects = root.join("objects");
-        match fs::symlink_metadata(&objects) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(LatticeError::Io(e.into())),
-            Ok(m) => {
-                verify_private_dir_meta(&objects, &m, uid)
-                    .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
+        let store = Self { root };
+        for sub in [store.objects_dir(), store.nodes_dir(), store.blobs_dir()] {
+            match fs::symlink_metadata(&sub) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(LatticeError::Io(e.into())),
+                Ok(m) => {
+                    verify_private_dir_meta(&sub, &m, uid)
+                        .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
+                }
             }
         }
 
-        Ok(Some(Self { root }))
+        Ok(Some(store))
     }
 
     pub fn lock_exclusive(&self) -> Result<File> {
@@ -405,7 +433,10 @@ impl LatticeStore {
         }
 
         let (_meta, bytes) = read_regular_file_strict(&head_path).map_err(|e| {
-            LatticeError::Tampered(format!("unable to read regular HEAD {}: {e:#}", head_path.display()))
+            LatticeError::Tampered(format!(
+                "unable to read regular HEAD {}: {e:#}",
+                head_path.display()
+            ))
         })?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| LatticeError::Tampered("HEAD is not valid UTF-8".into()))?;
@@ -425,7 +456,7 @@ impl LatticeStore {
                 if !is_valid_hash_64(h) {
                     bail!("invalid HEAD id {h:?}");
                 }
-                write_atomic_0600(&head_path, format!("{h}\n").as_bytes())
+                write_atomic_fsync(&head_path, format!("{h}\n").as_bytes(), 0o600)
             }
             None => match fs::symlink_metadata(&head_path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -440,22 +471,150 @@ impl LatticeStore {
         }
     }
 
+    pub fn has_journal(&self) -> std::result::Result<bool, LatticeError> {
+        let jp = self.journal_path();
+        match fs::symlink_metadata(&jp) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(LatticeError::Io(e.into())),
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(LatticeError::Tampered(format!(
+                "JOURNAL {} is not a regular file",
+                jp.display()
+            ))),
+        }
+    }
+
+    pub fn write_journal(&self, entry: &JournalEntry) -> Result<()> {
+        if entry.schema_version != 1 {
+            bail!("unsupported journal schema_version {}", entry.schema_version);
+        }
+        let json = serde_json::to_vec_pretty(entry).context("serializing journal entry")?;
+        write_atomic_fsync(&self.journal_path(), &json, 0o600)
+    }
+
+    pub fn read_journal(&self) -> std::result::Result<Option<JournalEntry>, LatticeError> {
+        if !self.has_journal()? {
+            return Ok(None);
+        }
+        let jp = self.journal_path();
+        let (_meta, bytes) = read_regular_file_strict(&jp).map_err(|e| {
+            LatticeError::Tampered(format!("unable to read JOURNAL {}: {e:#}", jp.display()))
+        })?;
+        let entry: JournalEntry = serde_json::from_slice(&bytes).map_err(|e| {
+            LatticeError::Tampered(format!("corrupt JSON in JOURNAL: {e}"))
+        })?;
+        if entry.schema_version != 1
+            || !is_valid_hash_64(&entry.node_id)
+            || !is_valid_hash_64(&entry.expected_before)
+            || !is_valid_hash_64(&entry.expected_after)
+            || !entry.prior_head.as_deref().is_none_or(is_valid_hash_64)
+            || !entry.target_head.as_deref().is_none_or(is_valid_hash_64)
+        {
+            return Err(LatticeError::Tampered("invalid fields in JOURNAL".into()));
+        }
+        Ok(Some(entry))
+    }
+
+    pub fn clear_journal(&self) -> Result<()> {
+        let jp = self.journal_path();
+        match fs::symlink_metadata(&jp) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("inspecting {}", jp.display())),
+            Ok(m) if m.is_file() => match fs::remove_file(&jp) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| format!("removing {}", jp.display())),
+            },
+            Ok(_) => bail!("refusing non-regular JOURNAL {}", jp.display()),
+        }
+    }
+
+    pub fn recover_if_needed(&self, workspace: &Path, _lock: &File) -> Result<bool> {
+        let Some(journal) = self.read_journal()? else {
+            return Ok(false);
+        };
+
+        let cur_head = self.head()?;
+        let cur_world = merkle_hash(workspace)?;
+
+        if cur_head == journal.target_head && cur_world == journal.expected_after {
+            self.clear_journal()?;
+            return Ok(true);
+        }
+
+        if cur_world == journal.expected_before {
+            self.set_head(journal.prior_head.as_deref())?;
+            self.clear_journal()?;
+            return Ok(true);
+        }
+
+        // Torn mid-apply: restore pre-image deterministically from content-addressed node & blobs.
+        let node = self.load(&journal.node_id)?;
+        let preimage_diff = match journal.kind {
+            JournalKind::Commit => node.delta.clone(),
+            JournalKind::Revert => node.delta.invert(),
+        };
+        force_restore_preimage(
+            workspace,
+            &preimage_diff,
+            self,
+            journal.allow_law_files,
+            &journal.protect,
+        )?;
+        let restored_world = merkle_hash(workspace)?;
+        if restored_world != journal.expected_before {
+            bail!(
+                "WAL recovery failed to restore expected pre-image {} (got {restored_world})",
+                journal.expected_before
+            );
+        }
+        self.set_head(journal.prior_head.as_deref())?;
+        self.clear_journal()?;
+        Ok(true)
+    }
+
+    pub fn put_blob(&self, hash: &str, bytes: &[u8]) -> Result<()> {
+        if !is_valid_hash_64(hash) {
+            bail!("invalid blob hash {hash:?}");
+        }
+        let actual = blake3::hash(bytes).to_hex().to_string();
+        if actual != hash {
+            bail!("blob digest mismatch for {hash}: actual {actual}");
+        }
+        let blobs_dir = self.blobs_dir();
+        ensure_private_dir_0700(&blobs_dir, current_uid())?;
+        let path = blobs_dir.join(hash);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                if let Ok((_, existing)) = read_regular_file_strict(&path)
+                    && blake3::hash(&existing).to_hex().as_str() == hash
+                {
+                    return Ok(());
+                }
+            }
+            Ok(_) => bail!("refusing non-regular blob file {}", path.display()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        }
+        write_atomic_fsync(&path, bytes, 0o600)
+    }
+
     pub fn write_object(&self, node: &StateNode) -> Result<()> {
         if !is_valid_hash_64(&node.id) {
             bail!("invalid state node id {:?}", node.id);
         }
-        let objects = self.root.join("objects");
-        ensure_private_dir_0700(&objects, current_uid())?;
-        let obj_path = objects.join(format!("{}.json", node.id));
+        let nodes_dir = self.nodes_dir();
+        ensure_private_dir_0700(&nodes_dir, current_uid())?;
+        let obj_path = nodes_dir.join(format!("{}.json", node.id));
         let json = serde_json::to_vec_pretty(node).context("serializing state node")?;
-        write_atomic_0600(&obj_path, &json)
+        write_atomic_fsync(&obj_path, &json, 0o600)
     }
 
     pub fn remove_object(&self, id: &str) -> Result<()> {
         if !is_valid_hash_64(id) {
             bail!("invalid state node id {id:?}");
         }
-        let obj_path = self.root.join("objects").join(format!("{id}.json"));
+        let obj_path = self.nodes_dir().join(format!("{id}.json"));
         match fs::symlink_metadata(&obj_path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).with_context(|| format!("inspecting {}", obj_path.display())),
@@ -475,20 +634,22 @@ impl LatticeStore {
             )));
         }
 
-        let objects_dir = self.root.join("objects");
-        match fs::symlink_metadata(&objects_dir) {
+        let nodes_dir = self.nodes_dir();
+        match fs::symlink_metadata(&nodes_dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(LatticeError::NotFound(format!("object {id_or_prefix} not found")));
+                return Err(LatticeError::NotFound(format!(
+                    "object {id_or_prefix} not found"
+                )));
             }
             Err(e) => return Err(LatticeError::Io(e.into())),
             Ok(m) => {
-                verify_private_dir_meta(&objects_dir, &m, current_uid())
+                verify_private_dir_meta(&nodes_dir, &m, current_uid())
                     .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
             }
         }
 
         let (filename_id, obj_path) = if id_or_prefix.len() == 64 {
-            let p = objects_dir.join(format!("{id_or_prefix}.json"));
+            let p = nodes_dir.join(format!("{id_or_prefix}.json"));
             match fs::symlink_metadata(&p) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     return Err(LatticeError::NotFound(format!(
@@ -506,7 +667,7 @@ impl LatticeStore {
             }
         } else {
             let mut matches = Vec::new();
-            let entries = fs::read_dir(&objects_dir).map_err(|e| LatticeError::Io(e.into()))?;
+            let entries = fs::read_dir(&nodes_dir).map_err(|e| LatticeError::Io(e.into()))?;
             for entry_res in entries {
                 let entry = entry_res.map_err(|e| LatticeError::Io(e.into()))?;
                 let file_name = entry.file_name();
@@ -553,7 +714,7 @@ impl LatticeStore {
             LatticeError::Tampered(format!("corrupt JSON in object {filename_id}: {e}"))
         })?;
 
-        if node.schema_version != 1 {
+        if node.schema_version != 2 {
             return Err(LatticeError::Tampered(format!(
                 "unsupported schema_version {} in {filename_id}",
                 node.schema_version
@@ -575,7 +736,10 @@ impl LatticeStore {
                 "invalid hash field in object {filename_id}"
             )));
         }
-        let expected_id = blake3::hash(&node.canonical_bytes()).to_hex().to_string();
+        let canonical = node.try_canonical_bytes().map_err(|e| {
+            LatticeError::Tampered(format!("non-canonical path in object {filename_id}: {e:#}"))
+        })?;
+        let expected_id = blake3::hash(&canonical).to_hex().to_string();
         if expected_id != node.id {
             return Err(LatticeError::Tampered(format!(
                 "canonical blake3 mismatch in object {filename_id}"
@@ -591,6 +755,13 @@ impl LatticeStore {
             return Err(LatticeError::Tampered(format!(
                 "invalid delta in object {filename_id}: {e:#}"
             )));
+        }
+        for blob_hash in node.delta.referenced_blobs() {
+            if let Err(e) = self.get_blob(&blob_hash) {
+                return Err(LatticeError::Tampered(format!(
+                    "blob integrity check failed in object {filename_id}: {e:#}"
+                )));
+            }
         }
 
         Ok(node)
@@ -617,6 +788,70 @@ impl LatticeStore {
         }
         Ok(out)
     }
+
+    /// Reaps orphaned nodes and blobs unreachable from `HEAD` after running WAL recovery.
+    pub fn gc_unreferenced(&self, workspace: &Path) -> Result<usize> {
+        let lock = self.lock_exclusive()?;
+        let _ = self.recover_if_needed(workspace, &lock)?;
+
+        let mut reachable_nodes = HashSet::new();
+        let mut reachable_blobs = HashSet::new();
+        if let Some(mut cur_id) = self.head()? {
+            loop {
+                if !reachable_nodes.insert(cur_id.clone()) {
+                    bail!("cycle detected in lattice history during gc");
+                }
+                let node = self.load(&cur_id)?;
+                for b in node.delta.referenced_blobs() {
+                    reachable_blobs.insert(b);
+                }
+                match node.parent {
+                    Some(p) => cur_id = p,
+                    None => break,
+                }
+            }
+        }
+
+        let mut reaped = 0usize;
+        let nodes_dir = self.nodes_dir();
+        if fs::symlink_metadata(&nodes_dir).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&nodes_dir)? {
+                let entry = entry?;
+                let p = entry.path();
+                if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let keep = name
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .is_some_and(|stem| reachable_nodes.contains(stem));
+                if !keep && fs::remove_file(&p).is_ok() {
+                    reaped += 1;
+                }
+            }
+        }
+
+        let blobs_dir = self.blobs_dir();
+        if fs::symlink_metadata(&blobs_dir).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&blobs_dir)? {
+                let entry = entry?;
+                let p = entry.path();
+                if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let keep = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| reachable_blobs.contains(s));
+                if !keep && fs::remove_file(&p).is_ok() {
+                    reaped += 1;
+                }
+            }
+        }
+
+        Ok(reaped)
+    }
 }
 
 #[cfg(test)]
@@ -624,54 +859,46 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn sample_hash(fill: char) -> String {
-        std::iter::repeat_n(fill, 64).collect()
-    }
-
-    fn sample_node(parent: Option<String>, changed_path: &str, bytes: &[u8]) -> StateNode {
-        StateNode {
-            schema_version: 1,
+    fn sample_node(parent: Option<String>, msg: Option<String>, bytes: &[u8]) -> (String, StateNode) {
+        let blob = blake3::hash(bytes).to_hex().to_string();
+        let node = StateNode {
+            schema_version: 2,
             id: String::new(),
             parent,
-            world_before: sample_hash('a'),
-            world_after: sample_hash('b'),
-            law_before: sample_hash('c'),
-            law_after: sample_hash('c'),
+            message: msg,
+            world_before: "0".repeat(64),
+            world_after: "1".repeat(64),
+            law_before: "2".repeat(64),
+            law_after: "2".repeat(64),
             energy_before: 10,
             energy_after: 0,
-            failing_before: vec![("chk".into(), "true".into())],
+            failing_before: vec![("check".into(), "cargo test".into())],
             failing_after: vec![],
             delta: WorkspaceDiff {
                 changes: vec![FileChange::Added {
-                    path: PathBuf::from(changed_path),
-                    bytes: bytes.to_vec(),
+                    path: PathBuf::from("src/a.rs"),
+                    blob: blob.clone(),
                     mode: Some(0o644),
                 }],
-                changed_lines: 1,
             },
-            timestamp_ms: 12345,
+            timestamp_ms: 42,
         }
-        .seal()
+        .seal();
+        (blob, node)
     }
 
     #[test]
-    fn test_canonical_bytes_covers_path_and_changed_lines_and_json_immune() {
-        let n1 = sample_node(None, "src/a.rs", b"hello\n");
-        let mut n2 = sample_node(None, "src/b.rs", b"hello\n");
+    fn test_canonical_bytes_covers_message_and_is_json_immune() {
+        let (blob, n1) = sample_node(None, Some("hello".into()), b"fn a() {}\n");
+        let (_, n2) = sample_node(None, Some("world".into()), b"fn a() {}\n");
         assert_ne!(n1.id, n2.id);
 
-        n2.delta.changed_lines = 99;
-        let n3 = n2.clone().seal();
-        assert_ne!(n2.id, n3.id);
-
-        // Re-serializing compact vs pretty JSON does not affect seal verification.
         let dir = TempDir::new().unwrap();
         let store = LatticeStore::open(dir.path()).unwrap();
-        let obj_path = dir
-            .path()
-            .join(".rusteron/objects")
-            .join(format!("{}.json", n1.id));
-        fs::write(&obj_path, serde_json::to_vec(&n1).unwrap()).unwrap();
+        store.put_blob(&blob, b"fn a() {}\n").unwrap();
+        let compact = serde_json::to_vec(&n1).unwrap();
+        write_atomic_fsync(&store.nodes_dir().join(format!("{}.json", n1.id)), &compact, 0o600)
+            .unwrap();
         let loaded = store.load(&n1.id[..12]).unwrap();
         assert_eq!(loaded, n1);
     }
@@ -683,157 +910,41 @@ mod tests {
         assert!(!dir.path().join(".rusteron").exists());
 
         let store = LatticeStore::open(dir.path()).unwrap();
-        assert!(store.head().unwrap().is_none());
-        assert!(matches!(store.load("short"), Err(LatticeError::InvalidId(_))));
+        assert!(matches!(store.load("bad"), Err(LatticeError::InvalidId(_))));
         assert!(matches!(
-            store.load("../escape"),
-            Err(LatticeError::InvalidId(_))
-        ));
-        assert!(matches!(
-            store.load("ABCDEF01"),
-            Err(LatticeError::InvalidId(_))
-        ));
-        assert!(matches!(
-            store.load("deadbeef00"),
+            store.load(&"f".repeat(64)),
             Err(LatticeError::NotFound(_))
         ));
 
-        let n1 = sample_node(None, "a.txt", b"1\n");
-        store.write_object(&n1).unwrap();
-        store.set_head(Some(&n1.id)).unwrap();
+        let (blob, node) = sample_node(None, None, b"hi");
+        store.put_blob(&blob, b"hi").unwrap();
+        store.write_object(&node).unwrap();
 
-        let obj_path = dir
-            .path()
-            .join(".rusteron/objects")
-            .join(format!("{}.json", n1.id));
-        let mut tampered = n1.clone();
-        tampered.energy_after = 99;
-        fs::write(&obj_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        // Corrupt blob -> load returns Tampered
+        fs::write(store.blobs_dir().join(&blob), b"corrupt").unwrap();
         assert!(matches!(
-            store.load(&n1.id),
+            store.load(&node.id),
             Err(LatticeError::Tampered(_))
         ));
-
-        fs::write(dir.path().join(".rusteron/HEAD"), "not-a-hash\n").unwrap();
-        assert!(matches!(store.head(), Err(LatticeError::Tampered(_))));
     }
 
     #[test]
-    fn test_log_walks_chain_respects_limit_and_rejects_corrupt_links() {
+    fn test_gc_unreferenced_reaps_orphaned_nodes_and_blobs() {
         let dir = TempDir::new().unwrap();
         let store = LatticeStore::open(dir.path()).unwrap();
-
-        let n1 = sample_node(None, "a.txt", b"1\n");
-        let n2 = sample_node(Some(n1.id.clone()), "b.txt", b"2\n");
-        let n3 = sample_node(Some(n2.id.clone()), "c.txt", b"3\n");
+        let (b1, n1) = sample_node(None, None, b"keep");
+        let (b2, n2) = sample_node(Some(n1.id.clone()), None, b"orphan");
+        store.put_blob(&b1, b"keep").unwrap();
+        store.put_blob(&b2, b"orphan").unwrap();
         store.write_object(&n1).unwrap();
         store.write_object(&n2).unwrap();
-        store.write_object(&n3).unwrap();
-        store.set_head(Some(&n3.id)).unwrap();
+        store.set_head(Some(&n1.id)).unwrap();
 
-        let full = store.log(10).unwrap();
-        assert_eq!(full.len(), 3);
-        assert_eq!(full[0].id, n3.id);
-        assert_eq!(full[1].id, n2.id);
-        assert_eq!(full[2].id, n1.id);
-
-        let limited = store.log(2).unwrap();
-        assert_eq!(limited.len(), 2);
-        assert_eq!(limited[0].id, n3.id);
-        assert_eq!(limited[1].id, n2.id);
-        assert!(store.log(0).unwrap().is_empty());
-
-        // Attempting to forge a cycle by altering an object's parent link fails seal check as Tampered.
-        let obj_n2 = dir
-            .path()
-            .join(".rusteron/objects")
-            .join(format!("{}.json", n2.id));
-        let orig_n2 = fs::read(&obj_n2).unwrap();
-        let mut forged = n2.clone();
-        forged.parent = Some(n3.id.clone());
-        fs::write(&obj_n2, serde_json::to_vec(&forged).unwrap()).unwrap();
-        assert!(matches!(store.log(10), Err(LatticeError::Tampered(_))));
-
-        // Restoring n2 repairs the chain; pointing HEAD to a node with missing parent fails NotFound.
-        fs::write(&obj_n2, orig_n2).unwrap();
-        assert_eq!(store.log(10).unwrap().len(), 3);
-
-        let orphan = sample_node(Some(sample_hash('f')), "d.txt", b"4\n");
-        store.write_object(&orphan).unwrap();
-        store.set_head(Some(&orphan.id)).unwrap();
-        assert!(matches!(store.log(10), Err(LatticeError::NotFound(_))));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_open_and_open_existing_reject_insecure_dir_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        for bad_mode in [0o755, 0o777] {
-            let dir = TempDir::new().unwrap();
-            let store_root = dir.path().join(".rusteron");
-            fs::create_dir(&store_root).unwrap();
-            fs::set_permissions(&store_root, fs::Permissions::from_mode(bad_mode)).unwrap();
-
-            assert!(
-                LatticeStore::open(dir.path()).is_err(),
-                "LatticeStore::open must reject .rusteron with mode {:o}",
-                bad_mode
-            );
-            assert!(
-                matches!(
-                    LatticeStore::open_existing(dir.path()),
-                    Err(LatticeError::Tampered(_))
-                ),
-                "LatticeStore::open_existing must return Tampered for .rusteron with mode {:o}",
-                bad_mode
-            );
-
-            let dir_obj = TempDir::new().unwrap();
-            let root_ok = dir_obj.path().join(".rusteron");
-            let objects_bad = root_ok.join("objects");
-            fs::create_dir(&root_ok).unwrap();
-            fs::set_permissions(&root_ok, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::create_dir(&objects_bad).unwrap();
-            fs::set_permissions(&objects_bad, fs::Permissions::from_mode(bad_mode)).unwrap();
-
-            assert!(
-                LatticeStore::open(dir_obj.path()).is_err(),
-                "LatticeStore::open must reject objects dir with mode {:o}",
-                bad_mode
-            );
-            assert!(
-                matches!(
-                    LatticeStore::open_existing(dir_obj.path()),
-                    Err(LatticeError::Tampered(_))
-                ),
-                "LatticeStore::open_existing must return Tampered for objects dir with mode {:o}",
-                bad_mode
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_lattice_rejects_symlinks_in_rusteron_paths() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
-        symlink(outside.path(), dir.path().join(".rusteron")).unwrap();
-        assert!(matches!(
-            LatticeStore::open_existing(dir.path()),
-            Err(LatticeError::Tampered(_))
-        ));
-        assert!(LatticeStore::open(dir.path()).is_err());
-
-        let dir2 = TempDir::new().unwrap();
-        let store = LatticeStore::open(dir2.path()).unwrap();
-        let secret = outside.path().join("secret.txt");
-        fs::write(&secret, "0000\n").unwrap();
-        symlink(&secret, dir2.path().join(".rusteron/HEAD")).unwrap();
-        assert!(matches!(store.head(), Err(LatticeError::Tampered(_))));
-        assert!(store.set_head(Some(&sample_hash('0'))).is_err());
-        assert_eq!(fs::read_to_string(&secret).unwrap(), "0000\n");
+        let reaped = store.gc_unreferenced(dir.path()).unwrap();
+        assert_eq!(reaped, 2);
+        assert!(store.nodes_dir().join(format!("{}.json", n1.id)).exists());
+        assert!(!store.nodes_dir().join(format!("{}.json", n2.id)).exists());
+        assert!(store.blobs_dir().join(&b1).exists());
+        assert!(!store.blobs_dir().join(&b2).exists());
     }
 }

@@ -1,21 +1,26 @@
-[oracle]
-kind = "agy"
-args = ["--mode", "accept-edits", "--disable-slash-commands"]
+[tension]
+# Self-hosting executes rusteron's own integration suite (which spawns inner unshare -rn +
+# Landlock V3 sandboxes), so outer self-hosting disables nested namespace wrapping while
+# running Cargo strictly in --offline mode.
+offline = false
+sandbox = false
 timeout_secs = 120
 
 [field]
-max_steps = 5
-parallel = 1
 collapse = "ask"
+protect = ["tests/"]
 
 [[invariant]]
 name = "cargo-check"
-kind = "command"
-run = "cargo check --quiet"
+run = "cargo check --offline --quiet"
+weight = 10
+
+[[invariant]]
+name = "cargo-clippy"
+run = "cargo clippy --offline --all-targets -- -D warnings"
 weight = 10
 
 [[invariant]]
 name = "cargo-test"
-kind = "command"
-run = "cargo test --quiet"
+run = "cargo test --offline --quiet"
 weight = 10

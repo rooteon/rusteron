@@ -39,3 +39,7 @@ cobertura.xml
 .Trashes
 Thumbs.db
 desktop.ini
+
+# Local ledgers & lattice store
+/.atlas/
+/.rusteron/

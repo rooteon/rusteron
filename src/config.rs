@@ -1,59 +1,20 @@
 use crate::collapse::CollapseMode;
-use crate::oracle::{AgyOracle, AgyPatchOracle, AnyOracle, CmdOracle, PatchCmdOracle};
+use crate::sys::read_regular_file_strict;
 use crate::tension::{InvariantSpec, TensionIsolation};
-use crate::world::{normalize_protect_pattern, read_regular_file_strict};
+use crate::world::{find_root_config_entries, normalize_protect_pattern};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub use crate::world::CONFIG_FILE_NAME;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OracleConfig {
-    #[serde(default = "default_oracle_kind")]
-    pub kind: String,
-    /// "direct" (mutates W' directly) | "patch" (zero-disk-access oracle emitting JSON Patch)
-    #[serde(default = "default_oracle_mode")]
-    pub mode: String,
-    #[serde(default = "default_agy_args")]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub command: String,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-impl Default for OracleConfig {
-    fn default() -> Self {
-        Self {
-            kind: default_oracle_kind(),
-            mode: default_oracle_mode(),
-            args: default_agy_args(),
-            command: String::new(),
-            timeout_secs: default_timeout_secs(),
-        }
-    }
-}
-
-fn default_oracle_kind() -> String {
-    "agy".to_string()
-}
-
-fn default_oracle_mode() -> String {
-    "direct".to_string()
-}
-
-pub fn default_agy_args() -> Vec<String> {
-    vec![
-        "--mode".to_string(),
-        "accept-edits".to_string(),
-        "--disable-slash-commands".to_string(),
-    ]
-}
-
 fn default_timeout_secs() -> u64 {
     120
+}
+
+fn default_collapse() -> CollapseMode {
+    CollapseMode::Ask
 }
 
 fn deserialize_protect<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
@@ -66,16 +27,41 @@ where
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TensionConfig {
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for TensionConfig {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            sandbox: false,
+            timeout_secs: default_timeout_secs(),
+        }
+    }
+}
+
+impl TensionConfig {
+    pub fn isolation(&self) -> TensionIsolation {
+        TensionIsolation {
+            offline: self.offline,
+            sandbox: self.sandbox,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FieldConfig {
-    #[serde(default = "default_max_steps")]
-    pub max_steps: usize,
-    #[serde(default = "default_parallel")]
-    pub parallel: usize,
     #[serde(default = "default_collapse")]
     pub collapse: CollapseMode,
-    #[serde(default)]
-    pub tunneling: bool,
     #[serde(default, deserialize_with = "deserialize_protect")]
     pub protect: Vec<PathBuf>,
 }
@@ -83,49 +69,42 @@ pub struct FieldConfig {
 impl Default for FieldConfig {
     fn default() -> Self {
         Self {
-            max_steps: default_max_steps(),
-            parallel: default_parallel(),
             collapse: default_collapse(),
-            tunneling: false,
             protect: Vec::new(),
         }
     }
 }
 
-fn default_max_steps() -> usize {
-    5
-}
-
-fn default_parallel() -> usize {
-    1
-}
-
-fn default_collapse() -> CollapseMode {
-    CollapseMode::Ask
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IntentSpec {
-    pub id: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RusteronConfig {
     #[serde(default)]
-    pub oracle: OracleConfig,
+    pub tension: TensionConfig,
     #[serde(default)]
     pub field: FieldConfig,
     #[serde(default)]
-    pub tension: TensionIsolation,
-    #[serde(default)]
     pub invariant: Vec<InvariantSpec>,
-    #[serde(default)]
-    pub intent: Vec<IntentSpec>,
 }
 
 impl RusteronConfig {
     pub fn load(workspace: &Path) -> Result<Self> {
+        let entries = find_root_config_entries(workspace)?;
+        if entries.len() > 1 {
+            bail!(
+                "ambiguous config files in {}: {:?}",
+                workspace.display(),
+                entries
+            );
+        }
+        if let Some(only) = entries.first()
+            && only != CONFIG_FILE_NAME
+        {
+            bail!(
+                "non-canonical config filename `{}` (expected `{CONFIG_FILE_NAME}`)",
+                only.to_string_lossy()
+            );
+        }
+
         let path = workspace.join(CONFIG_FILE_NAME);
         let (_meta, bytes) = read_regular_file_strict(&path)?;
         let raw = String::from_utf8(bytes)
@@ -140,11 +119,8 @@ impl RusteronConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.field.max_steps == 0 {
-            bail!("field.max_steps must be >= 1");
-        }
-        if self.field.parallel == 0 || self.field.parallel > 4 {
-            bail!("field.parallel must be in 1..=4");
+        if self.tension.timeout_secs == 0 {
+            bail!("tension.timeout_secs must be >= 1");
         }
         for pat in &self.field.protect {
             let raw = pat.to_str().ok_or_else(|| {
@@ -159,13 +135,16 @@ impl RusteronConfig {
                 );
             }
         }
-        let mut seen_names = std::collections::BTreeSet::new();
+        let mut seen_names = BTreeSet::new();
         for inv in &self.invariant {
             if inv.name.trim().is_empty() {
                 bail!("invariant name must be non-empty");
             }
             if !seen_names.insert(inv.name.as_str()) {
                 bail!("duplicate invariant name `{}` in rusteron.toml", inv.name);
+            }
+            if inv.run.trim().is_empty() {
+                bail!("invariant `{}` command must be non-empty", inv.name);
             }
             if inv.weight == 0 {
                 bail!("invariant `{}` weight must be >= 1", inv.name);
@@ -177,59 +156,7 @@ impl RusteronConfig {
                 );
             }
         }
-        match self.oracle.mode.as_str() {
-            "direct" | "patch" => {}
-            other => bail!("unknown oracle.mode `{other}` (expected \"direct\" or \"patch\")"),
-        }
-        match self.oracle.kind.as_str() {
-            "agy" => {}
-            "cmd" => {
-                if self.oracle.command.trim().is_empty() {
-                    bail!("oracle.command must be non-empty when oracle.kind = \"cmd\"");
-                }
-            }
-            other => bail!("unknown oracle.kind `{other}` (expected \"agy\" or \"cmd\")"),
-        }
         Ok(())
-    }
-
-    pub fn build_oracle(&self, kind_override: Option<&str>) -> Result<AnyOracle> {
-        let kind = kind_override.unwrap_or(self.oracle.kind.as_str());
-        let timeout = Duration::from_secs(self.oracle.timeout_secs.max(1));
-        match kind {
-            "agy" => {
-                if self.oracle.mode == "patch" {
-                    Ok(AnyOracle::AgyPatch(AgyPatchOracle {
-                        binary: "agy".to_string(),
-                        args: self.oracle.args.clone(),
-                        timeout,
-                    }))
-                } else {
-                    Ok(AnyOracle::Agy(AgyOracle {
-                        binary: "agy".to_string(),
-                        args: self.oracle.args.clone(),
-                        timeout,
-                    }))
-                }
-            }
-            "cmd" => {
-                if self.oracle.command.trim().is_empty() {
-                    bail!("oracle.command must be set in rusteron.toml to use --oracle cmd");
-                }
-                if self.oracle.mode == "patch" {
-                    Ok(AnyOracle::PatchCmd(PatchCmdOracle {
-                        command: self.oracle.command.clone(),
-                        timeout,
-                    }))
-                } else {
-                    Ok(AnyOracle::Cmd(CmdOracle {
-                        command: self.oracle.command.clone(),
-                        timeout,
-                    }))
-                }
-            }
-            other => bail!("unknown oracle `{other}` (expected \"agy\" or \"cmd\")"),
-        }
     }
 }
 
@@ -271,24 +198,12 @@ weight = 10
     };
 
     let tension_block = if cfg!(target_os = "linux") {
-        "[tension]\noffline = true\nsandbox = true\n\n"
+        "[tension]\noffline = true\nsandbox = true\ntimeout_secs = 120\n\n"
     } else {
-        ""
+        "[tension]\ntimeout_secs = 120\n\n"
     };
 
-    format!(
-        r#"[oracle]
-kind = "agy"
-args = ["--mode", "accept-edits", "--disable-slash-commands"]
-timeout_secs = 120
-
-[field]
-max_steps = 5
-parallel = 1
-collapse = "ask"
-
-{tension_block}{invariants}"#
-    )
+    format!("{tension_block}[field]\ncollapse = \"ask\"\n\n{invariants}")
 }
 
 #[cfg(test)]
@@ -307,28 +222,25 @@ run = "true"
         )
         .unwrap();
 
-        assert_eq!(cfg.oracle.kind, "agy");
-        assert_eq!(
-            cfg.oracle.args,
-            vec!["--mode", "accept-edits", "--disable-slash-commands"]
-        );
-        assert_eq!(cfg.field.max_steps, 5);
-        assert_eq!(cfg.field.parallel, 1);
+        assert_eq!(cfg.tension.timeout_secs, 120);
+        assert!(!cfg.tension.offline);
+        assert!(!cfg.tension.sandbox);
         assert_eq!(cfg.field.collapse, CollapseMode::Ask);
         assert_eq!(cfg.invariant.len(), 1);
         assert_eq!(cfg.invariant[0].weight, 10);
     }
 
     #[test]
-    fn test_rejects_invalid_parallel_or_unknown_oracle() {
+    fn test_rejects_unknown_fields_and_invalid_values() {
+        assert!(RusteronConfig::parse("[tension]\nofline = true\n").is_err());
+        assert!(RusteronConfig::parse("[tension]\ntimeout_secs = 0\n").is_err());
+        assert!(RusteronConfig::parse("[oracle]\nkind = \"cmd\"\n").is_err());
         assert!(
-            RusteronConfig::parse("[field]\nparallel = 0\n").is_err()
+            RusteronConfig::parse("[[invariant]]\nname = \"a\"\nrun = \"   \"\n").is_err()
         );
         assert!(
-            RusteronConfig::parse("[oracle]\nkind = \"bogus\"\n").is_err()
-        );
-        assert!(
-            RusteronConfig::parse("[oracle]\nkind = \"cmd\"\ncommand = \"\"\n").is_err()
+            RusteronConfig::parse("[[invariant]]\nname = \"a\"\nrun = \"true\"\nweight = 0\n")
+                .is_err()
         );
     }
 
@@ -345,11 +257,6 @@ protect = ["tests/", "src/lib.rs"]
             cfg.field.protect,
             vec![PathBuf::from("tests"), PathBuf::from("src/lib.rs")]
         );
-        assert_eq!(
-            cfg.field.protect[0].as_os_str(),
-            Path::new("tests").as_os_str()
-        );
-
         assert!(FieldConfig::default().protect.is_empty());
 
         for bad in [
@@ -376,15 +283,13 @@ protect = ["tests/", "src/lib.rs"]
         assert!(manual.validate().is_err());
         manual.field.protect = vec![PathBuf::from("tests/")];
         assert!(manual.validate().is_err());
-        manual.field.protect = vec![PathBuf::from("tests/unit/")];
-        assert!(manual.validate().is_err());
         manual.field.protect = vec![PathBuf::from("")];
         assert!(manual.validate().is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_config_load_rejects_symlink_directory_and_fifo() {
+    fn test_config_load_rejects_symlink_directory_fifo_and_mixed_case() {
         use std::fs;
         use std::os::unix::fs::symlink;
         use std::process::Command;
@@ -393,7 +298,19 @@ protect = ["tests/", "src/lib.rs"]
         fs::write(ok_dir.path().join("rusteron.toml"), "[field]\n").unwrap();
         assert!(RusteronConfig::load(ok_dir.path()).is_ok());
 
-        // Symlink to valid file must be rejected
+        let mc_dir = TempDir::new().unwrap();
+        fs::write(mc_dir.path().join("Rusteron.toml"), "[field]\n").unwrap();
+        assert!(RusteronConfig::load(mc_dir.path()).is_err());
+
+        let dup_dir = TempDir::new().unwrap();
+        fs::write(dup_dir.path().join("rusteron.toml"), "[field]\n").unwrap();
+        let _ = fs::write(dup_dir.path().join("Rusteron.toml"), "[field]\n");
+        if dup_dir.path().join("Rusteron.toml").exists()
+            && dup_dir.path().join("rusteron.toml").exists()
+        {
+            assert!(RusteronConfig::load(dup_dir.path()).is_err());
+        }
+
         let sym_dir = TempDir::new().unwrap();
         fs::write(sym_dir.path().join("real.toml"), "[field]\n").unwrap();
         symlink(
@@ -403,17 +320,14 @@ protect = ["tests/", "src/lib.rs"]
         .unwrap();
         assert!(RusteronConfig::load(sym_dir.path()).is_err());
 
-        // Symlink to /dev/zero must fail immediately without OOM
         let zero_dir = TempDir::new().unwrap();
         symlink("/dev/zero", zero_dir.path().join("rusteron.toml")).unwrap();
         assert!(RusteronConfig::load(zero_dir.path()).is_err());
 
-        // Directory named rusteron.toml must be rejected
         let dir_toml = TempDir::new().unwrap();
         fs::create_dir_all(dir_toml.path().join("rusteron.toml")).unwrap();
         assert!(RusteronConfig::load(dir_toml.path()).is_err());
 
-        // FIFO named rusteron.toml must fail immediately without blocking
         let fifo_dir = TempDir::new().unwrap();
         let st = Command::new("mkfifo")
             .arg(fifo_dir.path().join("rusteron.toml"))
@@ -422,7 +336,6 @@ protect = ["tests/", "src/lib.rs"]
         assert!(st.success());
         assert!(RusteronConfig::load(fifo_dir.path()).is_err());
 
-        // Non-UTF-8 rusteron.toml must fail cleanly
         let utf8_dir = TempDir::new().unwrap();
         fs::write(utf8_dir.path().join("rusteron.toml"), b"\xff\xfe").unwrap();
         assert!(RusteronConfig::load(utf8_dir.path()).is_err());

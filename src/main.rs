@@ -1,34 +1,24 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use rusteron::collapse::{
-    CollapseMode, WorkspaceDiff, render_unified_diff, validate_collapse_mode,
-};
-use rusteron::config::{CONFIG_FILE_NAME, RusteronConfig, generate_starter_config};
-use rusteron::cow::{CowSuperpositionFactory, next_run_id};
-use rusteron::field::{
-    FieldParams, RelaxOutcome, run_relaxation_with_initial, sorted_failing_from_snapshot,
-};
+use rusteron::collapse::CollapseMode;
+use rusteron::config::{CONFIG_FILE_NAME, generate_starter_config};
 use rusteron::gate::{
-    TransitionProposal, commit_transition, confirm_prompt, crystallize_session, evaluate_in_probe,
-    invariant_pairs, revert_head, verify_node,
+    ConfirmationPrompt, CrystallizeOutcome, RevertOutcome, VerifyOutcome, crystallize_session,
+    evaluate_status, revert_head, show_node, verify_node,
 };
 use rusteron::lattice::{LatticeError, LatticeStore};
 use rusteron::session;
-use rusteron::tension::CommandTensionEvaluator;
-use rusteron::watch::watch_workspace;
-use rusteron::world::{law_hash, list_tracked_files, merkle_hash};
-use serde::Deserialize;
+use serde::Serialize;
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     name = "rusteron",
     version,
-    about = "Equilibrium Field Kernel for workspaces (W, I, T(W,I), CoW relax -> collapse)"
+    about = "Sovereign proof-carrying reality kernel for workspaces (W, L, T, CoW -> Crystallize -> Verify)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,50 +61,51 @@ impl From<CliRevertCollapse> for CollapseMode {
 enum Commands {
     /// Creates a starter rusteron.toml auto-detecting cargo/npm/pytest
     Init,
-    /// Computes Merkle hash of W and evaluates T(W, I) inside a CoW probe; exits 0 iff T == 0
-    Status,
-    /// Runs one equilibrium convergence cycle inside isolated CoW superpositions
-    Relax {
+    /// Evaluates W, L, and T(W, L) inside a hermetic CoW probe; exits 0 iff T == 0
+    Status {
         #[arg(long)]
-        intent: Option<String>,
-        #[arg(long, value_enum)]
-        collapse: Option<CliCollapse>,
-        #[arg(long)]
-        parallel: Option<usize>,
-        #[arg(long)]
-        oracle: Option<String>,
+        json: bool,
     },
-    /// Watches W and rusteron.toml; triggers relax whenever T(W, I) > 0
-    Watch {
-        #[arg(long, value_enum)]
-        collapse: Option<CliCollapse>,
-    },
-    /// Opens an isolated CoW session worktree for external agents or shell edits
+    /// Opens an isolated CoW session worktree
     Open {
         #[arg(long)]
         json: bool,
     },
     /// Lists active CoW sessions for the current workspace
-    Sessions,
-    /// Evaluates W + delta from a session inside a CoW probe and commits if accepted
+    Sessions {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluates W + delta from a session inside a CoW probe and commits a sealed StateNode
     Crystallize {
         id: String,
         #[arg(long, value_enum)]
         collapse: Option<CliCollapse>,
         #[arg(long)]
         amend_law: bool,
+        #[arg(short = 'm', long)]
+        message: Option<String>,
     },
     /// Discards an active CoW session without modifying W
     Discard { id: String },
-    /// Reaps stale CoW sessions and abandoned run branches across cache roots
-    Gc {
-        #[arg(long, default_value_t = 86400)]
-        max_age_secs: u64,
-    },
     /// Shows sealed lattice state transitions recorded in .rusteron
     Log {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Shows a sealed StateNode receipt and its unified diff
+    Show {
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reconstructs state transitions from HEAD and replays T(W_before) -> T(W_after)
+    Verify {
+        id: Option<String>,
+        #[arg(long)]
+        allow_unsafe_replay: bool,
     },
     /// Unitarity rollback of HEAD transition (with post-image and protect verification)
     Revert {
@@ -124,15 +115,12 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliRevertCollapse::Ask)]
         collapse: CliRevertCollapse,
     },
-    /// Reconstructs state transitions from HEAD and replays T(W_before) -> T(W_after)
-    Verify {
-        id: Option<String>,
-        #[arg(long)]
-        allow_unsafe_replay: bool,
+    /// Recovers pending WAL, reaps stale CoW sessions/runs, and prunes orphaned objects
+    Gc {
+        #[arg(long, default_value_t = 86400)]
+        max_age_secs: u64,
     },
-    /// Antigravity Stop-hook receptor: silent when T==0 or no rusteron.toml, blocks stop when T>0
-    HookStop,
-    /// Internal helper: applies Linux Landlock write-gate inside an unshare netns and execs `sh -c`.
+    /// Internal helper: applies Linux Landlock write-gate and execs `sh -c`
     #[command(hide = true)]
     SandboxExec {
         dir: PathBuf,
@@ -141,17 +129,50 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct StopHookInput {
-    #[serde(default)]
-    cwd: Option<PathBuf>,
-    #[serde(default)]
-    workspace_paths: Vec<PathBuf>,
-    #[serde(default)]
-    termination_reason: String,
-    #[serde(default)]
-    continuation_active: bool,
+fn confirm_stdin(prompt: &ConfirmationPrompt) -> Result<bool> {
+    match prompt {
+        ConfirmationPrompt::LawExec { toml_diff } => {
+            println!("Modified {CONFIG_FILE_NAME} detected:\n{toml_diff}");
+            ask_yn("Execute invariants from modified rusteron.toml? [y/N]")
+        }
+        ConfirmationPrompt::Commit {
+            diff,
+            energy_before,
+            energy_after,
+            law_changed,
+        } => {
+            print!("{diff}");
+            println!(
+                "Transition ready (T: {energy_before} -> {energy_after}, law: {})",
+                if *law_changed { "amended" } else { "same" }
+            );
+            ask_yn("Collapse changes into workspace? [y/N]")
+        }
+        ConfirmationPrompt::Revert {
+            node_id,
+            inverse_diff,
+            law_changed,
+        } => {
+            print!("{inverse_diff}");
+            println!(
+                "Ready to revert {} (law: {})",
+                &node_id[..12],
+                if *law_changed { "amended" } else { "same" }
+            );
+            ask_yn("Revert HEAD transition in workspace? [y/N]")
+        }
+    }
+}
+
+fn ask_yn(prompt: &str) -> Result<bool> {
+    print!("{prompt} ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn main() -> ExitCode {
@@ -191,82 +212,83 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             println!("Created {}", target.display());
             Ok(ExitCode::from(0))
         }
-        Commands::Status => {
-            let cfg = RusteronConfig::load(ws)?;
-            let hash = merkle_hash(ws)?;
-            let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
-            let report = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?;
-            println!("W={}", &hash[..hash.len().min(12)]);
-            for r in &report.results {
-                let mark = if r.passed { "PASS" } else { "FAIL" };
-                println!(
-                    "  [{mark}] {} (weight={}, {}ms)",
-                    r.name, r.weight, r.duration_ms
-                );
-            }
-            if report.energy == 0 {
-                println!("EQUILIBRIUM (T=0)");
-                Ok(ExitCode::from(0))
+        Commands::Status { json } => {
+            let outcome = evaluate_status(ws)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
-                println!("TENSION (T={})", report.energy);
-                Ok(ExitCode::from(1))
-            }
-        }
-        Commands::Relax {
-            intent,
-            collapse,
-            parallel,
-            oracle,
-        } => run_relax_cmd(
-            ws,
-            intent,
-            collapse.map(Into::into),
-            parallel,
-            oracle.as_deref(),
-        ),
-        Commands::Watch { collapse } => {
-            let mode = collapse.map(Into::into);
-            watch_workspace(ws, Duration::from_millis(750), || {
-                let cfg = RusteronConfig::load(ws)?;
-                let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
-                let report = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?;
-                if report.energy > 0 {
-                    let _ = run_relax_cmd(ws, None, mode, None, None)?;
+                println!(
+                    "W={} L={}",
+                    &outcome.world_hash[..outcome.world_hash.len().min(12)],
+                    &outcome.law_hash[..outcome.law_hash.len().min(12)],
+                );
+                for r in &outcome.report.results {
+                    let mark = if r.passed { "PASS" } else { "FAIL" };
+                    println!("  [{mark}] {} (weight={}, {}ms)", r.name, r.weight, r.duration_ms);
                 }
-                Ok(())
-            })?;
-            Ok(ExitCode::from(0))
+                if outcome.report.energy == 0 {
+                    println!("EQUILIBRIUM (T=0)");
+                } else {
+                    println!("TENSION (T={})", outcome.report.energy);
+                }
+            }
+            Ok(ExitCode::from(u8::from(outcome.report.energy != 0)))
         }
         Commands::Open { json } => {
             let (manifest, work_dir) = session::open(ws)?;
             if json {
+                #[derive(Serialize)]
+                struct OpenJson<'a> {
+                    id: &'a str,
+                    workspace: &'a Path,
+                    work_dir: &'a Path,
+                    base_hash: &'a str,
+                }
                 println!(
                     "{}",
-                    serde_json::json!({
-                        "id": manifest.id,
-                        "workspace": manifest.workspace,
-                        "work_dir": work_dir,
-                        "base_hash": manifest.base_hash,
-                    })
+                    serde_json::to_string(&OpenJson {
+                        id: &manifest.id,
+                        workspace: &manifest.workspace,
+                        work_dir: &work_dir,
+                        base_hash: &manifest.base_hash,
+                    })?
                 );
             } else {
-                println!("id: {}", manifest.id);
-                println!("work_dir: {}", work_dir.display());
+                println!("Session: {}", manifest.id);
+                println!("Workdir: {}", work_dir.display());
             }
             Ok(ExitCode::from(0))
         }
-        Commands::Sessions => {
-            let sessions = session::list(ws)?;
-            if sessions.is_empty() {
+        Commands::Sessions { json } => {
+            let entries = session::list(ws)?;
+            if json {
+                #[derive(Serialize)]
+                struct SessItem<'a> {
+                    id: &'a str,
+                    base_hash: &'a str,
+                    work_dir: &'a Path,
+                    created_ms: u128,
+                }
+                let items: Vec<_> = entries
+                    .iter()
+                    .map(|(m, w)| SessItem {
+                        id: &m.id,
+                        base_hash: &m.base_hash,
+                        work_dir: w,
+                        created_ms: m.created_ms,
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if entries.is_empty() {
                 println!("(no active sessions)");
             } else {
-                for (m, work_dir) in sessions {
+                for (manifest, work_dir) in entries {
                     println!(
                         "{}\t{}\t{}\t{}",
-                        m.id,
-                        &m.base_hash[..m.base_hash.len().min(12)],
+                        manifest.id,
+                        &manifest.base_hash[..manifest.base_hash.len().min(12)],
                         work_dir.display(),
-                        m.created_ms
+                        manifest.created_ms
                     );
                 }
             }
@@ -276,37 +298,187 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
             id,
             collapse,
             amend_law,
-        } => crystallize_session(ws, &id, collapse.map(Into::into), amend_law),
+            message,
+        } => {
+            match crystallize_session(
+                ws,
+                &id,
+                collapse.map(Into::into),
+                amend_law,
+                message.as_deref(),
+                confirm_stdin,
+            )? {
+                CrystallizeOutcome::Committed { node, .. } => {
+                    println!(
+                        "CRYSTALLIZED {} (T: {} -> {}, law: {})",
+                        &node.id[..12],
+                        node.energy_before,
+                        node.energy_after,
+                        if node.law_before != node.law_after {
+                            "amended"
+                        } else {
+                            "same"
+                        }
+                    );
+                    Ok(ExitCode::from(0))
+                }
+                CrystallizeOutcome::DryRunAccepted {
+                    diff_text,
+                    energy_before,
+                    energy_after,
+                    law_changed,
+                } => {
+                    print!("{diff_text}");
+                    println!(
+                        "DRY-RUN ACCEPTED (T: {energy_before} -> {energy_after}, law: {}; session kept open)",
+                        if law_changed { "amended" } else { "same" }
+                    );
+                    Ok(ExitCode::from(0))
+                }
+                CrystallizeOutcome::Rejected { reason } => {
+                    println!("GATE REJECTED: {reason}");
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
         Commands::Discard { id } => {
             session::discard(ws, &id)?;
             println!("Discarded session {id}");
             Ok(ExitCode::from(0))
         }
-        Commands::Gc { max_age_secs } => {
-            let reaped = session::gc(max_age_secs)?;
-            println!("Reaped {reaped} stale cache entry(ies)");
-            Ok(ExitCode::from(0))
-        }
-        Commands::Log { limit } => run_log_cmd(ws, limit),
+        Commands::Log { limit, json } => run_log_cmd(ws, limit, json),
+        Commands::Show { id, json } => match show_node(ws, id.as_deref()) {
+            Ok(out) => {
+                if json {
+                    #[derive(Serialize)]
+                    struct ShowJson<'a> {
+                        node: &'a rusteron::lattice::StateNode,
+                        diff: &'a str,
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ShowJson {
+                            node: &out.node,
+                            diff: &out.diff_text,
+                        })?
+                    );
+                } else {
+                    println!("Node: {}", out.node.id);
+                    if let Some(p) = &out.node.parent {
+                        println!("Parent: {p}");
+                    }
+                    if let Some(m) = &out.node.message {
+                        println!("Message: {m}");
+                    }
+                    println!(
+                        "Energy: {} -> {} (law: {})",
+                        out.node.energy_before,
+                        out.node.energy_after,
+                        if out.node.law_before != out.node.law_after {
+                            "amended"
+                        } else {
+                            "same"
+                        }
+                    );
+                    print!("{}", out.diff_text);
+                }
+                Ok(ExitCode::from(0))
+            }
+            Err(LatticeError::Tampered(msg)) => {
+                println!("TAMPERED: {msg}");
+                Ok(ExitCode::from(1))
+            }
+            Err(e) => Err(anyhow::anyhow!(e)),
+        },
+        Commands::Verify {
+            id,
+            allow_unsafe_replay,
+        } => match verify_node(ws, id.as_deref(), allow_unsafe_replay)? {
+            VerifyOutcome::Verified { node, hops } => {
+                println!(
+                    "VERIFIED {} (hops: {hops}, T: {} -> {}, law: {})",
+                    &node.id[..12],
+                    node.energy_before,
+                    node.energy_after,
+                    if node.law_before != node.law_after {
+                        "amended"
+                    } else {
+                        "same"
+                    }
+                );
+                Ok(ExitCode::from(0))
+            }
+            VerifyOutcome::Tampered { reason } => {
+                println!("TAMPERED: {reason}");
+                Ok(ExitCode::from(1))
+            }
+        },
         Commands::Revert {
             id,
             amend_law,
             collapse,
-        } => revert_head(ws, id.as_deref(), amend_law, collapse.into()),
-        Commands::Verify {
-            id,
-            allow_unsafe_replay,
-        } => verify_node(ws, id.as_deref(), allow_unsafe_replay),
-        Commands::HookStop => run_hook_stop(),
+        } => match revert_head(ws, id.as_deref(), amend_law, collapse.into(), confirm_stdin)? {
+            RevertOutcome::Reverted {
+                reverted_id,
+                new_head,
+                ..
+            } => {
+                println!(
+                    "REVERTED {} (HEAD -> {})",
+                    &reverted_id[..12],
+                    new_head
+                        .as_deref()
+                        .map(|p| &p[..12])
+                        .unwrap_or("(none)")
+                );
+                Ok(ExitCode::from(0))
+            }
+            RevertOutcome::DryRun {
+                node_id,
+                inverse_diff,
+            } => {
+                print!("{inverse_diff}");
+                println!("DRY-RUN (revert of {} not applied; workspace untouched)", &node_id[..12]);
+                Ok(ExitCode::from(0))
+            }
+            RevertOutcome::Rejected { reason } => {
+                println!("GATE REJECTED: {reason}");
+                Ok(ExitCode::from(1))
+            }
+            RevertOutcome::Tampered { reason } => {
+                println!("TAMPERED: {reason}");
+                Ok(ExitCode::from(1))
+            }
+        },
+        Commands::Gc { max_age_secs } => {
+            let reaped_cache = session::gc(max_age_secs)?;
+            let reaped_objects = match LatticeStore::open_existing(ws) {
+                Ok(Some(store)) => store.gc_unreferenced(ws)?,
+                Ok(None) => 0,
+                Err(LatticeError::Tampered(msg)) => {
+                    println!("TAMPERED: {msg}");
+                    return Ok(ExitCode::from(1));
+                }
+                Err(e) => return Err(anyhow::anyhow!(e)),
+            };
+            println!(
+                "Reaped {reaped_cache} cache entry/entries and {reaped_objects} lattice object(s)"
+            );
+            Ok(ExitCode::from(0))
+        }
         Commands::SandboxExec { dir, cmd } => run_sandbox_exec(&dir, &cmd),
     }
 }
 
-fn run_log_cmd(ws: &Path, limit: usize) -> Result<ExitCode> {
+fn run_log_cmd(ws: &Path, limit: usize, json: bool) -> Result<ExitCode> {
     let store = match LatticeStore::open_existing(ws) {
         Ok(Some(s)) => s,
         Ok(None) => {
-            println!("(no lattice history)");
+            if json {
+                println!("[]");
+            } else {
+                println!("(no lattice history)");
+            }
             return Ok(ExitCode::from(0));
         }
         Err(LatticeError::Tampered(msg)) => {
@@ -316,288 +488,76 @@ fn run_log_cmd(ws: &Path, limit: usize) -> Result<ExitCode> {
         Err(e) => return Err(anyhow::anyhow!(e)),
     };
 
-    let nodes = match store.log(limit) {
-        Ok(n) => n,
+    match store.has_journal() {
+        Ok(true) => {
+            println!("TAMPERED: unrecovered WAL .rusteron/JOURNAL present (run `rusteron gc`)");
+            return Ok(ExitCode::from(1));
+        }
+        Ok(false) => {}
         Err(LatticeError::Tampered(msg)) => {
             println!("TAMPERED: {msg}");
             return Ok(ExitCode::from(1));
         }
         Err(e) => return Err(anyhow::anyhow!(e)),
-    };
-
-    if nodes.is_empty() {
-        println!("(no lattice history)");
-    } else {
-        for node in nodes {
-            let law = if node.law_before == node.law_after {
-                "same"
-            } else {
-                "amended"
-            };
-            println!(
-                "{}\tE:{}->{}\tlaw:{}\t{}",
-                &node.id[..node.id.len().min(12)],
-                node.energy_before,
-                node.energy_after,
-                law,
-                node.timestamp_ms
-            );
-        }
     }
-    Ok(ExitCode::from(0))
+
+    match store.log(limit) {
+        Ok(nodes) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
+            } else if nodes.is_empty() {
+                println!("(no lattice history)");
+            } else {
+                for n in nodes {
+                    let law_tag = if n.law_before != n.law_after {
+                        "amended"
+                    } else {
+                        "same"
+                    };
+                    let msg = n.message.as_deref().unwrap_or("");
+                    if msg.is_empty() {
+                        println!(
+                            "{}\tE:{}->{}\tlaw:{law_tag}\t{}",
+                            &n.id[..12],
+                            n.energy_before,
+                            n.energy_after,
+                            n.timestamp_ms
+                        );
+                    } else {
+                        println!(
+                            "{}\tE:{}->{}\tlaw:{law_tag}\t{}\t{}",
+                            &n.id[..12],
+                            n.energy_before,
+                            n.energy_after,
+                            n.timestamp_ms,
+                            msg
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::from(0))
+        }
+        Err(LatticeError::Tampered(msg)) => {
+            println!("TAMPERED: {msg}");
+            Ok(ExitCode::from(1))
+        }
+        Err(e) => Err(anyhow::anyhow!(e)),
+    }
 }
 
 fn run_sandbox_exec(dir: &Path, cmd: &str) -> Result<ExitCode> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        rusteron::tension::apply_landlock_write_gate(dir)?;
+        let err = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .exec();
+        Err(err.into())
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (dir, cmd);
-        bail!("sandbox-exec requires Linux Landlock; refusing to run unsandboxed");
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        rusteron::tension::apply_landlock_write_gate(dir)?;
-
-        use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(dir)
-            .exec();
-        Err(anyhow::anyhow!("exec sh failed: {err}"))
-    }
-}
-
-fn run_hook_stop() -> Result<ExitCode> {
-    let mut raw = String::new();
-    let _ = io::stdin().read_to_string(&mut raw);
-    let input: StopHookInput = serde_json::from_str(&raw).unwrap_or_default();
-
-    // Never loop on forced continuations or override user cancel / errors.
-    if input.continuation_active || input.termination_reason != "NO_TOOL_CALL" {
-        println!("{{}}");
-        return Ok(ExitCode::from(0));
-    }
-
-    let candidate_ws = input
-        .cwd
-        .filter(|p| p.join(CONFIG_FILE_NAME).exists())
-        .or_else(|| {
-            input
-                .workspace_paths
-                .into_iter()
-                .find(|p| p.join(CONFIG_FILE_NAME).exists())
-        });
-
-    let Some(ws) = candidate_ws else {
-        println!("{{}}");
-        return Ok(ExitCode::from(0));
-    };
-
-    let Ok(cfg) = RusteronConfig::load(&ws) else {
-        println!("{{}}");
-        return Ok(ExitCode::from(0));
-    };
-
-    let timeout = Duration::from_secs(cfg.oracle.timeout_secs.clamp(1, 25));
-    let report = match evaluate_in_probe(&ws, &cfg.invariant, timeout, &cfg.tension) {
-        Ok(r) => r,
-        Err(e) => {
-            let out = serde_json::json!({
-                "decision": "continue",
-                "reason": format!("Equilibrium gate (rusteron): failed to evaluate invariants ({e:#}).")
-            });
-            println!("{out}");
-            return Ok(ExitCode::from(0));
-        }
-    };
-
-    if report.energy == 0 {
-        println!("{{}}");
-    } else {
-        let failed_names: Vec<String> = report
-            .results
-            .iter()
-            .filter(|r| !r.passed)
-            .map(|r| format!("{} (weight={})", r.name, r.weight))
-            .collect();
-        let reason = format!(
-            "Equilibrium gate (rusteron): T={} — failing invariants: {}. Fix these before stopping.",
-            report.energy,
-            failed_names.join(", ")
-        );
-        let out = serde_json::json!({
-            "decision": "continue",
-            "reason": reason
-        });
-        println!("{out}");
-    }
-
-    Ok(ExitCode::from(0))
-}
-
-struct RelaxCollapseCtx<'a> {
-    ws: &'a Path,
-    cfg: &'a RusteronConfig,
-    base_hash: &'a str,
-    invariants_before: &'a [(String, String)],
-    energy_before: u64,
-    failing_before: &'a [(String, String)],
-    mode: CollapseMode,
-}
-
-fn commit_relax_proposal(
-    ctx: &RelaxCollapseCtx<'_>,
-    energy_after: u64,
-    failing_after: &[(String, String)],
-    diff: &WorkspaceDiff,
-) -> Result<()> {
-    let law_before = law_hash(ctx.ws, &ctx.cfg.field.protect)?;
-    let proposal = TransitionProposal {
-        workspace: ctx.ws,
-        base_hash: ctx.base_hash,
-        law_before: &law_before,
-        law_after: &law_before,
-        allow_amend_law: false,
-        protect_before: &ctx.cfg.field.protect,
-        invariants_before: ctx.invariants_before,
-        energy_before: ctx.energy_before,
-        energy_after,
-        failing_before: ctx.failing_before,
-        failing_after,
-        delta: diff,
-        mode: ctx.mode,
-    };
-    commit_transition(&proposal)?;
-    Ok(())
-}
-
-fn run_relax_cmd(
-    ws: &Path,
-    cli_intent: Option<String>,
-    collapse_override: Option<CollapseMode>,
-    parallel_override: Option<usize>,
-    oracle_override: Option<&str>,
-) -> Result<ExitCode> {
-    let cfg = RusteronConfig::load(ws)?;
-    let mode = collapse_override.unwrap_or(cfg.field.collapse);
-    let parallel = parallel_override.unwrap_or(cfg.field.parallel);
-    if parallel == 0 || parallel > 4 {
-        bail!("--parallel must be in 1..=4 (got {parallel})");
-    }
-    let base_hash = merkle_hash(ws)?;
-    let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
-
-    let tension_eval = CommandTensionEvaluator {
-        invariants: cfg.invariant.clone(),
-        timeout,
-        isolation: cfg.tension.clone(),
-    };
-
-    let oracle = cfg.build_oracle(oracle_override)?;
-    let cow = CowSuperpositionFactory {
-        ws_hash: base_hash.clone(),
-        run_id: next_run_id(),
-    };
-
-    // Hermetic T_0: initial tension measurement runs inside a disposable CoW clone.
-    let initial = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?.into_snapshot();
-    if initial.energy == 0 && cli_intent.is_some() {
-        validate_collapse_mode(mode, false)?;
-    }
-
-    let initial_energy = initial.energy;
-    let initial_failing = sorted_failing_from_snapshot(&initial);
-    let inv_before = invariant_pairs(&cfg.invariant);
-    let collapse_ctx = RelaxCollapseCtx {
-        ws,
-        cfg: &cfg,
-        base_hash: &base_hash,
-        invariants_before: &inv_before,
-        energy_before: initial_energy,
-        failing_before: &initial_failing,
-        mode,
-    };
-
-    let params = FieldParams {
-        max_steps: cfg.field.max_steps,
-        parallel,
-        intents: cfg.intent.iter().map(|i| i.description.clone()).collect(),
-        cli_intent,
-        tunneling: cfg.field.tunneling,
-        protect: cfg.field.protect.clone(),
-    };
-
-    let outcome = run_relaxation_with_initial(
-        ws,
-        &params,
-        initial,
-        &cow,
-        &tension_eval,
-        &oracle,
-        &list_tracked_files,
-    )?;
-
-    match outcome {
-        RelaxOutcome::AlreadyEquilibrium { .. } => {
-            println!("EQUILIBRIUM (T=0)");
-            Ok(ExitCode::from(0))
-        }
-        RelaxOutcome::Converged {
-            initial_energy,
-            final_energy,
-            steps,
-            diff,
-            strict_decrease,
-        } => {
-            validate_collapse_mode(mode, strict_decrease)?;
-            println!(
-                "CONVERGED: T: {initial_energy} -> {final_energy} ({steps} step(s), {} file(s), {} changed line(s))",
-                diff.changes.len(),
-                diff.changed_lines
-            );
-            print!("{}", render_unified_diff(&diff));
-
-            let should_commit = match mode {
-                CollapseMode::Auto => true,
-                CollapseMode::Ask => {
-                    if confirm_prompt("Collapse delta into workspace? [y/N]")? {
-                        true
-                    } else {
-                        println!("DECLINED (workspace untouched)");
-                        return Ok(ExitCode::from(1));
-                    }
-                }
-                CollapseMode::Never => false,
-            };
-            if should_commit {
-                commit_relax_proposal(&collapse_ctx, final_energy, &[], &diff)?;
-                println!("COLLAPSED into {}", ws.display());
-            }
-            Ok(ExitCode::from(0))
-        }
-        RelaxOutcome::Stalled {
-            initial_energy,
-            best_energy,
-            steps,
-            diff,
-            best_failing,
-        } => {
-            println!("STALLED: T: {initial_energy} -> {best_energy} after {steps} step(s)");
-            if let Some(d) = diff
-                && best_energy < initial_energy
-            {
-                print!("{}", render_unified_diff(&d));
-                let should_commit = match mode {
-                    CollapseMode::Auto => true,
-                    CollapseMode::Ask => confirm_prompt("Collapse delta into workspace? [y/N]")?,
-                    CollapseMode::Never => false,
-                };
-                if should_commit {
-                    commit_relax_proposal(&collapse_ctx, best_energy, &best_failing, &d)?;
-                    println!("PARTIAL COLLAPSE applied (tension still {best_energy})");
-                }
-            }
-            Ok(ExitCode::from(1))
-        }
+        bail!("sandbox-exec requires Linux")
     }
 }

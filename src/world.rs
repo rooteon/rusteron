@@ -1,195 +1,13 @@
+use crate::sys::read_regular_file_strict;
 use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "rusteron.toml";
 const GITIGNORE_FILE_NAME: &str = ".gitignore";
-
-#[cfg(unix)]
-pub(crate) mod unix_open_flags {
-    use std::ffi::c_int;
-
-    pub(crate) const O_RDONLY: c_int = 0;
-    pub(crate) const O_WRONLY: c_int = 1;
-    pub(crate) const ENXIO: c_int = 6;
-    pub(crate) const ENODEV: c_int = 19;
-    pub(crate) const EINVAL: c_int = 22;
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        all(target_os = "android", target_pointer_width = "32")
-    ))]
-    pub(crate) type ModeT = u16;
-
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        all(target_os = "android", target_pointer_width = "32")
-    )))]
-    pub(crate) type ModeT = u32;
-
-    macro_rules! unix_flags {
-        ( $( $pred:meta => ($nofollow:expr, $nonblock:expr, $dir:expr, $cloexec:expr, $creat:expr, $excl:expr, $at_removedir:expr, $eloop:expr, $eopnotsupp:expr) ),+ $(,)? ) => {
-            $(
-                #[cfg($pred)]
-                const FLAGS: (c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) =
-                    ($nofollow, $nonblock, $dir, $cloexec, $creat, $excl, $at_removedir, $eloop, $eopnotsupp);
-            )+
-
-            #[cfg(not(any( $( $pred ),+ )))]
-            const FLAGS: (c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) = {
-                compile_error!("unsupported Unix target for unix_open_flags");
-                (0, 0, 0, 0, 0, 0, 0, 0, 0)
-            };
-        };
-    }
-
-    unix_flags!(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k"
-            )
-        ) => (0o100_000, 0o4_000, 0o40_000, 0o2_000_000, 0o100, 0o200, 0x200, 40, 95),
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "csky",
-                target_arch = "hexagon"
-            )
-        ) => (0o400_000, 0o4_000, 0o200_000, 0o2_000_000, 0o100, 0o200, 0x200, 40, 95),
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "mips",
-                target_arch = "mips32r6",
-                target_arch = "mips64",
-                target_arch = "mips64r6"
-            )
-        ) => (0o400_000, 0x80, 0o200_000, 0x80000, 0x100, 0x400, 0x200, 90, 122),
-        all(
-            target_os = "linux",
-            any(target_arch = "sparc", target_arch = "sparc64")
-        ) => (0o400_000, 0x4000, 0o200_000, 0x400000, 0x200, 0x800, 0x200, 62, 45),
-        any(target_os = "macos", target_os = "ios") =>
-            (0x0100, 0x0004, 0x100_000, 0x100_0000, 0x0200, 0x0800, 0x0080, 62, 102),
-        target_os = "freebsd" =>
-            (0x0100, 0x0004, 0x0002_0000, 0x0010_0000, 0x0200, 0x0800, 0x0800, 62, 45),
-        target_os = "dragonfly" =>
-            (0x0100, 0x0004, 0x0800_0000, 0x0002_0000, 0x0200, 0x0800, 2, 62, 45),
-        target_os = "netbsd" =>
-            (0x0100, 0x0004, 0x0020_0000, 0x0040_0000, 0x0200, 0x0800, 0x0800, 62, 45),
-        target_os = "openbsd" =>
-            (0x0100, 0x0004, 0x0002_0000, 0x0001_0000, 0x0200, 0x0800, 0x08, 62, 45),
-        any(target_os = "illumos", target_os = "solaris") =>
-            (0x20000, 0x0080, 0x100_0000, 0x80_0000, 0x100, 0x400, 0x1, 90, 122),
-    );
-
-    pub(crate) const O_NOFOLLOW: c_int = FLAGS.0;
-    pub(crate) const O_NONBLOCK: c_int = FLAGS.1;
-    pub(crate) const O_DIRECTORY: c_int = FLAGS.2;
-    pub(crate) const O_CLOEXEC: c_int = FLAGS.3;
-    pub(crate) const O_CREAT: c_int = FLAGS.4;
-    pub(crate) const O_EXCL: c_int = FLAGS.5;
-    pub(crate) const AT_REMOVEDIR: c_int = FLAGS.6;
-    pub(crate) const ELOOP: c_int = FLAGS.7;
-    pub(crate) const EOPNOTSUPP: c_int = FLAGS.8;
-}
-
-#[cfg(unix)]
-pub(crate) fn current_uid() -> u32 {
-    unsafe extern "C" {
-        fn getuid() -> u32;
-    }
-    // SAFETY: `getuid(2)` takes no pointers, has no preconditions, and cannot fail.
-    unsafe { getuid() }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn current_uid() -> u32 {
-    0
-}
-
-pub(crate) fn verify_private_dir_meta(path: &Path, meta: &fs::Metadata, uid: u32) -> Result<()> {
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!("refusing symlink or non-directory at {}", path.display());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != uid {
-            bail!(
-                "refusing directory {} owned by uid {} (expected {uid})",
-                path.display(),
-                meta.uid()
-            );
-        }
-        if (meta.mode() & 0o077) != 0 {
-            bail!(
-                "refusing directory {} with insecure mode {:o} (must be 0700)",
-                path.display(),
-                meta.mode() & 0o777
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = uid;
-    Ok(())
-}
-
-pub(crate) fn ensure_private_dir_0700(path: &Path, uid: u32) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).with_context(|| format!("creating directory {}", path.display())),
-    }
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting directory {}", path.display()))?;
-    verify_private_dir_meta(path, &meta, uid)
-}
-
-pub(crate) fn sanitize_control_chars(s: &str, escape_tabs: bool) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() && (escape_tabs || c != '\t') {
-            let code = c as u32;
-            if code <= 0xff {
-                let _ = write!(&mut out, "\\x{code:02x}");
-            } else {
-                let _ = write!(&mut out, "\\u{{{code:x}}}");
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 fn os_eq_ascii_ci(name: &OsStr, expected: &str) -> bool {
     name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
@@ -238,52 +56,6 @@ fn symlink_target_bytes(target: &Path) -> Vec<u8> {
 #[cfg(not(unix))]
 fn symlink_target_bytes(target: &Path) -> Vec<u8> {
     target.to_string_lossy().as_bytes().to_vec()
-}
-
-/// Opens `path` without following symlinks and without blocking on FIFOs/devices,
-/// and verifies on the opened file descriptor that it is a regular file.
-pub(crate) fn open_regular_file_no_follow(path: &Path) -> Result<(fs::File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK)
-            .open(path)
-            .with_context(|| format!("opening regular file {}", path.display()))?
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let lm = fs::symlink_metadata(path)
-            .with_context(|| format!("reading metadata for {}", path.display()))?;
-        if !lm.is_file() {
-            bail!(
-                "refusing non-regular file (directory, symlink, FIFO, socket, or device) at {}",
-                path.display()
-            );
-        }
-        fs::File::open(path).with_context(|| format!("opening regular file {}", path.display()))?
-    };
-    let meta = file
-        .metadata()
-        .with_context(|| format!("reading fd metadata for {}", path.display()))?;
-    if !meta.is_file() {
-        bail!(
-            "refusing non-regular file (directory, symlink, FIFO, socket, or device) at {}",
-            path.display()
-        );
-    }
-    Ok((file, meta))
-}
-
-/// Opens `path` strictly via `open_regular_file_no_follow` and reads its bytes.
-pub(crate) fn read_regular_file_strict(path: &Path) -> Result<(fs::Metadata, Vec<u8>)> {
-    use std::io::Read;
-    let (mut file, meta) = open_regular_file_no_follow(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("reading regular file {}", path.display()))?;
-    Ok((meta, bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +442,17 @@ fn hash_regular_law_entry(hasher: &mut blake3::Hasher, root: &Path, rel: &Path) 
     Ok(())
 }
 
+pub fn find_root_config_entries(workspace: &Path) -> Result<Vec<OsString>> {
+    let mut entries = Vec::new();
+    for entry in read_sorted_dir_entries(workspace)? {
+        let name = entry.file_name();
+        if is_config_file_name(&name) {
+            entries.push(name);
+        }
+    }
+    Ok(entries)
+}
+
 /// Computes the deterministic domain-tagged `blake3` hash of the workspace's invariant law
 /// (`TOML`: `rusteron.toml`, `IGN`: all active `.gitignore` files, `PROT`: tracked protected paths).
 /// Fails closed if any law file or protected ancestor is a symlink, directory (where file expected),
@@ -723,6 +506,7 @@ pub fn law_hash(root: &Path, protect: &[PathBuf]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::{current_uid, ensure_private_dir_0700, verify_private_dir_meta};
     use tempfile::TempDir;
 
     #[test]
@@ -1344,18 +1128,6 @@ mod tests {
                 "symlinked mixed-case Tests ancestor must fail closed"
             );
         }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn test_world_unix_open_flags_match_linux_x86_64() {
-        assert_eq!(unix_open_flags::O_CREAT, 0o100);
-        assert_eq!(unix_open_flags::O_EXCL, 0o200);
-        assert_eq!(unix_open_flags::O_NONBLOCK, 0o4000);
-        assert_eq!(unix_open_flags::O_DIRECTORY, 0o200_000);
-        assert_eq!(unix_open_flags::O_NOFOLLOW, 0o400_000);
-        assert_eq!(unix_open_flags::O_CLOEXEC, 0o2_000_000);
-        assert_eq!(unix_open_flags::AT_REMOVEDIR, 0x200);
     }
 
     #[cfg(unix)]

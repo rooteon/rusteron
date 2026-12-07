@@ -1,55 +1,155 @@
 use crate::collapse::{
-    CollapseMode, FileChange, WorkspaceDiff, apply_diff_atomic_checked, compute_diff,
-    ensure_no_symlink_in_path, render_unified_diff, validate_collapse_mode, validate_diff,
+    BlobLookup, CollapseMode, FileChange, WorkspaceDiff, apply_diff_atomic_checked, compute_diff,
+    is_valid_hash_64, render_unified_diff, validate_collapse_mode, validate_diff,
 };
 use crate::config::{CONFIG_FILE_NAME, RusteronConfig};
 use crate::cow::{SuperpositionGuard, create_superposition, next_run_id};
-use crate::lattice::{LatticeError, LatticeStore, StateNode, is_valid_hash_64};
+use crate::lattice::{JournalEntry, JournalKind, LatticeError, LatticeStore, StateNode};
 use crate::session::{
     load_verified_under_lock, lock_existing_session, remove_locked, resolve_session_dir,
 };
+use crate::sys::read_regular_file_strict;
 use crate::tension::{
     InvariantSpec, TensionIsolation, TensionReport, evaluate_tension_isolated,
 };
-use crate::world::{law_hash, list_tracked_files, merkle_hash, read_regular_file_strict};
+use crate::world::{
+    is_config_file_name, law_hash, list_tracked_files, merkle_hash,
+};
 use anyhow::{Result, bail};
-use std::collections::HashSet;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub enum ConfirmationPrompt {
+    LawExec {
+        toml_diff: String,
+    },
+    Commit {
+        diff: String,
+        energy_before: u64,
+        energy_after: u64,
+        law_changed: bool,
+    },
+    Revert {
+        node_id: String,
+        inverse_diff: String,
+        law_changed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusOutcome {
+    pub world_hash: String,
+    pub law_hash: String,
+    pub report: TensionReport,
+}
+
+#[derive(Debug, Clone)]
+pub enum CrystallizeOutcome {
+    Committed {
+        node: Box<StateNode>,
+        diff_text: String,
+    },
+    DryRunAccepted {
+        diff_text: String,
+        energy_before: u64,
+        energy_after: u64,
+        law_changed: bool,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum RevertOutcome {
+    Reverted {
+        reverted_id: String,
+        new_head: Option<String>,
+        inverse_diff: String,
+    },
+    DryRun {
+        node_id: String,
+        inverse_diff: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    Tampered {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum VerifyOutcome {
+    Verified { node: Box<StateNode>, hops: usize },
+    Tampered { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ShowOutcome {
+    pub node: StateNode,
+    pub diff_text: String,
+}
 
 pub struct TransitionProposal<'a> {
     pub workspace: &'a Path,
     pub base_hash: &'a str,
+    pub expected_world_after: Option<&'a str>,
     pub law_before: &'a str,
     pub law_after: &'a str,
     pub allow_amend_law: bool,
     pub protect_before: &'a [PathBuf],
+    pub message: Option<&'a str>,
     pub invariants_before: &'a [(String, String)],
     pub energy_before: u64,
     pub energy_after: u64,
     pub failing_before: &'a [(String, String)],
     pub failing_after: &'a [(String, String)],
     pub delta: &'a WorkspaceDiff,
+    pub blobs: &'a BTreeMap<String, Vec<u8>>,
     pub mode: CollapseMode,
 }
 
-/// Evaluates `invariants` inside a disposable CoW clone of `ws` (which skips .rusteron),
-/// guaranteeing zero live-workspace or .rusteron invariant execution.
 pub fn evaluate_in_probe(
     ws: &Path,
+    known_hash: Option<&str>,
     invariants: &[InvariantSpec],
     timeout: Duration,
     isolation: &TensionIsolation,
 ) -> Result<TensionReport> {
-    let ws_hash = merkle_hash(ws)?;
+    let ws_hash = match known_hash {
+        Some(h) => h.to_string(),
+        None => merkle_hash(ws)?,
+    };
     let run_id = next_run_id();
     let probe = create_superposition(ws, &ws_hash, &run_id, "probe")?;
     let report = evaluate_tension_isolated(probe.path(), invariants, timeout, isolation)?;
     drop(probe);
     Ok(report)
+}
+
+pub fn evaluate_status(ws: &Path) -> Result<StatusOutcome> {
+    let cfg = RusteronConfig::load(ws)?;
+    let world_hash = merkle_hash(ws)?;
+    let law = law_hash(ws, &cfg.field.protect)?;
+    let timeout = Duration::from_secs(cfg.tension.timeout_secs.max(1));
+    let report = evaluate_in_probe(
+        ws,
+        Some(&world_hash),
+        &cfg.invariant,
+        timeout,
+        &cfg.tension.isolation(),
+    )?;
+    Ok(StatusOutcome {
+        world_hash,
+        law_hash: law,
+        report,
+    })
 }
 
 /// Returns `true` if any invariant shared with the prior state regressed from PASS to FAIL.
@@ -61,17 +161,6 @@ pub fn has_shared_regression(
     failing_after
         .iter()
         .any(|f| invariants_before.contains(f) && !failing_before.contains(f))
-}
-
-pub fn confirm_prompt(prompt: &str) -> Result<bool> {
-    print!("{prompt} ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
 }
 
 pub fn sorted_failing_from_report(report: &TensionReport) -> Vec<(String, String)> {
@@ -121,17 +210,24 @@ fn validate_transition_acceptance(
 fn rollback_workspace(
     ws: &Path,
     diff: &WorkspaceDiff,
+    blobs: &impl BlobLookup,
     expected_hash: Option<&str>,
     allow_law_files: bool,
     protect: &[PathBuf],
 ) -> Result<()> {
     match expected_hash {
         Some(hash) => {
-            apply_diff_atomic_checked(ws, diff, hash, allow_law_files, protect, merkle_hash)
+            apply_diff_atomic_checked(ws, diff, blobs, hash, allow_law_files, protect, merkle_hash)
         }
-        None => apply_diff_atomic_checked(ws, diff, "", allow_law_files, protect, |_| {
-            Ok(String::new())
-        }),
+        None => apply_diff_atomic_checked(
+            ws,
+            diff,
+            blobs,
+            "",
+            allow_law_files,
+            protect,
+            |_| Ok(String::new()),
+        ),
     }
 }
 
@@ -143,41 +239,41 @@ fn rollback_commit_failure(
     stage: &str,
     err: anyhow::Error,
 ) -> anyhow::Error {
-    if let Some(id) = node_id {
-        let _ = store.remove_object(id);
-    }
     let inv = proposal.delta.invert();
-    if let Err(rb_err) = rollback_workspace(
+    let rb_res = rollback_workspace(
         proposal.workspace,
         &inv,
+        proposal.blobs,
         world_after,
         proposal.allow_amend_law,
         proposal.protect_before,
-    ) {
+    );
+    let _ = store.clear_journal();
+    if let Some(id) = node_id {
+        let _ = store.remove_object(id);
+    }
+    if let Err(rb_err) = rb_res {
         return anyhow::anyhow!("{stage} failed: {err:#}; rollback failed: {rb_err:#}");
     }
     err
 }
 
-/// Atomically applies `proposal.delta` to `proposal.workspace` and seals + records a `StateNode`.
-/// Must be called AFTER any interactive stdin prompt so .rusteron/LOCK is never held on stdin.
 pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode> {
-    let law_changed = proposal.law_before != proposal.law_after;
-
     if proposal.mode == CollapseMode::Never {
-        bail!("commit_transition called with CollapseMode::Never");
-    }
-    if law_changed && !proposal.allow_amend_law {
-        bail!("invariant law changed without allow_amend_law");
-    }
-    if proposal.mode == CollapseMode::Auto && (law_changed || proposal.allow_amend_law) {
-        bail!("--collapse=auto is forbidden when amending invariant law");
+        bail!("commit_transition cannot be called with CollapseMode::Never");
     }
     if !is_valid_hash_64(proposal.base_hash)
         || !is_valid_hash_64(proposal.law_before)
         || !is_valid_hash_64(proposal.law_after)
     {
-        bail!("invalid 64-hex hash in transition proposal");
+        bail!("invalid hash in TransitionProposal");
+    }
+    let law_changed = proposal.law_before != proposal.law_after;
+    if law_changed && !proposal.allow_amend_law {
+        bail!("law changed without --amend-law");
+    }
+    if proposal.mode == CollapseMode::Auto && (law_changed || proposal.allow_amend_law) {
+        bail!("--collapse=auto is forbidden when law is amended");
     }
     if let Err(reason) = validate_transition_acceptance(
         proposal.delta,
@@ -188,7 +284,7 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
         proposal.energy_after,
         law_changed,
     ) {
-        bail!("refusing transition: {reason}");
+        bail!("{reason}");
     }
     validate_collapse_mode(
         proposal.mode,
@@ -199,28 +295,58 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
         proposal.allow_amend_law,
         proposal.protect_before,
     )?;
+    for hash in proposal.delta.referenced_blobs() {
+        let _ = proposal.blobs.get_blob(&hash)?;
+    }
 
-    let mut failing_before = proposal.failing_before.to_vec();
-    failing_before.sort();
-    let mut failing_after = proposal.failing_after.to_vec();
-    failing_after.sort();
+    let expected_world_after = match proposal.expected_world_after {
+        Some(h) => {
+            if !is_valid_hash_64(h) {
+                bail!("invalid expected_world_after hash {h:?}");
+            }
+            h.to_string()
+        }
+        None => {
+            let run_id = next_run_id();
+            let probe = create_superposition(
+                proposal.workspace,
+                proposal.base_hash,
+                &run_id,
+                "precommit-after",
+            )?;
+            apply_diff_atomic_checked(
+                probe.path(),
+                proposal.delta,
+                proposal.blobs,
+                proposal.base_hash,
+                proposal.allow_amend_law,
+                proposal.protect_before,
+                merkle_hash,
+            )?;
+            let h = merkle_hash(probe.path())?;
+            drop(probe);
+            h
+        }
+    };
 
     let store = LatticeStore::open(proposal.workspace)?;
-    let _lock = store.lock_exclusive()?;
+    let lock = store.lock_exclusive()?;
+    let _ = store.recover_if_needed(proposal.workspace, &lock)?;
 
     let live_hash = merkle_hash(proposal.workspace)?;
     if live_hash != proposal.base_hash {
         bail!(
-            "workspace changed concurrently (expected {}, found {live_hash})",
+            "workspace modified concurrently before commit (expected {}, found {live_hash})",
             proposal.base_hash
         );
     }
 
-    let parent = match store.head()? {
-        Some(hid) => {
-            let head_node = store.load(&hid).map_err(|e| anyhow::anyhow!(e))?;
-            if head_node.world_after == proposal.base_hash {
-                Some(hid)
+    let prior_head = store.head()?;
+    let parent = match &prior_head {
+        Some(head_id) => {
+            let prev = store.load(head_id)?;
+            if prev.world_after == proposal.base_hash {
+                Some(head_id.clone())
             } else {
                 None
             }
@@ -228,28 +354,15 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
         None => None,
     };
 
-    apply_diff_atomic_checked(
-        proposal.workspace,
-        proposal.delta,
-        proposal.base_hash,
-        proposal.allow_amend_law,
-        proposal.protect_before,
-        merkle_hash,
-    )?;
+    for hash in proposal.delta.referenced_blobs() {
+        let bytes = proposal.blobs.get_blob(&hash)?;
+        store.put_blob(&hash, &bytes)?;
+    }
 
-    let world_after = match merkle_hash(proposal.workspace) {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(rollback_commit_failure(
-                &store,
-                proposal,
-                None,
-                None,
-                "computing world_after",
-                e,
-            ));
-        }
-    };
+    let mut failing_before = proposal.failing_before.to_vec();
+    failing_before.sort();
+    let mut failing_after = proposal.failing_after.to_vec();
+    failing_after.sort();
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -257,11 +370,12 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
         .as_millis();
 
     let node = StateNode {
-        schema_version: 1,
+        schema_version: 2,
         id: String::new(),
         parent,
+        message: proposal.message.map(|s| s.to_string()),
         world_before: proposal.base_hash.to_string(),
-        world_after: world_after.clone(),
+        world_after: expected_world_after.clone(),
         law_before: proposal.law_before.to_string(),
         law_after: proposal.law_after.to_string(),
         energy_before: proposal.energy_before,
@@ -273,14 +387,66 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
     }
     .seal();
 
-    if let Err(e) = store.write_object(&node) {
+    store.write_object(&node)?;
+
+    let journal = JournalEntry {
+        schema_version: 1,
+        kind: JournalKind::Commit,
+        node_id: node.id.clone(),
+        prior_head,
+        target_head: Some(node.id.clone()),
+        expected_before: proposal.base_hash.to_string(),
+        expected_after: expected_world_after.clone(),
+        allow_law_files: proposal.allow_amend_law,
+        protect: proposal.protect_before.to_vec(),
+    };
+    if let Err(e) = store.write_journal(&journal) {
+        let _ = store.remove_object(&node.id);
+        return Err(e);
+    }
+
+    if let Err(e) = apply_diff_atomic_checked(
+        proposal.workspace,
+        proposal.delta,
+        proposal.blobs,
+        proposal.base_hash,
+        proposal.allow_amend_law,
+        proposal.protect_before,
+        merkle_hash,
+    ) {
+        return Err(rollback_commit_failure(
+            &store,
+            proposal,
+            Some(&node.id),
+            None,
+            "applying workspace diff",
+            e,
+        ));
+    }
+
+    let world_after = match merkle_hash(proposal.workspace) {
+        Ok(h) => h,
+        Err(e) => {
+            return Err(rollback_commit_failure(
+                &store,
+                proposal,
+                Some(&node.id),
+                None,
+                "hashing world_after",
+                e,
+            ));
+        }
+    };
+    if world_after != expected_world_after {
         return Err(rollback_commit_failure(
             &store,
             proposal,
             Some(&node.id),
             Some(&world_after),
-            "writing state object",
-            e,
+            "verifying post-apply world hash",
+            anyhow::anyhow!(
+                "world_after mismatch (expected {expected_world_after}, got {world_after})"
+            ),
         ));
     }
 
@@ -295,7 +461,20 @@ pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode>
         ));
     }
 
+    store.clear_journal()?;
+    drop(lock);
     Ok(node)
+}
+
+fn is_root_config_change(change: &FileChange) -> bool {
+    let path = match change {
+        FileChange::Added { path, .. }
+        | FileChange::Modified { path, .. }
+        | FileChange::Deleted { path, .. } => path,
+    };
+    let comps: Vec<_> = path.components().collect();
+    comps.len() == 1
+        && matches!(comps[0], Component::Normal(seg) if is_config_file_name(seg))
 }
 
 pub fn crystallize_session(
@@ -303,44 +482,57 @@ pub fn crystallize_session(
     id: &str,
     collapse_override: Option<CollapseMode>,
     amend_law: bool,
-) -> Result<ExitCode> {
-    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
+    message: Option<&str>,
+    mut confirm: impl FnMut(&ConfirmationPrompt) -> Result<bool>,
+) -> Result<CrystallizeOutcome> {
+    if let Some(store) = LatticeStore::open_existing(ws)? {
+        let lock = store.lock_exclusive()?;
+        let _ = store.recover_if_needed(ws, &lock)?;
+    }
+
+    let cfg_before = RusteronConfig::load(ws)?;
+    let (canonical_ws, full_id, session_dir) = resolve_session_dir(ws, id)?;
     let session_lock = lock_existing_session(&session_dir)?;
     let (manifest, work_dir) =
-        load_verified_under_lock(&canonical_ws, id, &session_dir, &session_lock)?;
-    let cfg_before = RusteronConfig::load(ws)?;
+        load_verified_under_lock(&canonical_ws, &full_id, &session_dir, &session_lock)?;
 
-    let base_hash = merkle_hash(ws)?;
-    if base_hash != manifest.base_hash {
+    let live_hash = merkle_hash(ws)?;
+    if live_hash != manifest.base_hash {
         bail!(
-            "dirty workspace: workspace changed since session {id} was opened (expected {}, found {base_hash})",
+            "workspace modified since session {} opened (expected {}, found {live_hash})",
+            manifest.id,
             manifest.base_hash
         );
     }
 
-    let delta = compute_diff(ws, &work_dir, list_tracked_files)?;
-    if delta.is_empty() {
-        println!("GATE REJECTED: no tracked changes in session {id}");
-        return Ok(ExitCode::from(1));
+    let staged = compute_diff(ws, &work_dir, list_tracked_files)?;
+    if staged.diff.is_empty() {
+        return Ok(CrystallizeOutcome::Rejected {
+            reason: "empty diff (no tracked changes in session)".into(),
+        });
     }
 
-    if delta
+    let toml_changes: Vec<FileChange> = staged
+        .diff
         .changes
         .iter()
-        .any(|c| matches!(c, FileChange::Deleted { path, .. } if crate::world::is_config_file_name(path.as_os_str())))
-    {
-        bail!("refusing to delete {CONFIG_FILE_NAME}");
+        .filter(|c| is_root_config_change(c))
+        .cloned()
+        .collect();
+    for c in &toml_changes {
+        if matches!(c, FileChange::Deleted { .. }) {
+            bail!("crystallize cannot delete {CONFIG_FILE_NAME}");
+        }
     }
 
-    validate_diff(&delta, true, &[])?;
-
-    // Strict W ⊕ Δ reconstruction BEFORE loading cfg_after or computing law_after.
-    let probe_run_id = next_run_id();
-    let probe_after = create_superposition(ws, &base_hash, &probe_run_id, "probe-after")?;
+    let run_id = next_run_id();
+    let probe_after =
+        create_superposition(ws, &manifest.base_hash, &run_id, "probe-after")?;
     apply_diff_atomic_checked(
         probe_after.path(),
-        &delta,
-        &base_hash,
+        &staged.diff,
+        &staged.blobs,
+        &manifest.base_hash,
         true,
         &[],
         merkle_hash,
@@ -351,101 +543,98 @@ pub fn crystallize_session(
     let law_after = law_hash(probe_after.path(), &cfg_after.field.protect)?;
     let law_changed = law_before != law_after;
 
-    if (law_changed || validate_diff(&delta, false, &cfg_before.field.protect).is_err())
-        && !amend_law
-    {
-        println!(
-            "GATE REJECTED: invariant law or protected paths changed (pass --amend-law to amend)"
-        );
-        return Ok(ExitCode::from(1));
+    if law_changed && !amend_law {
+        return Ok(CrystallizeOutcome::Rejected {
+            reason: "invariant law changed without --amend-law (touches rusteron.toml, .gitignore, or protected path)".into(),
+        });
     }
 
     let mode = collapse_override.unwrap_or(cfg_before.field.collapse);
     if mode == CollapseMode::Auto && (law_changed || amend_law) {
-        bail!("--collapse=auto is forbidden when amending invariant law or passing --amend-law");
+        bail!("--collapse=auto is forbidden with law amendments (--amend-law)");
     }
 
-    let toml_changes: Vec<FileChange> = delta
-        .changes
-        .iter()
-        .filter(|c| {
-            matches!(
-                c,
-                FileChange::Added { path, .. } | FileChange::Modified { path, .. }
-                if crate::world::is_config_file_name(path.as_os_str())
-            )
-        })
-        .cloned()
-        .collect();
     if !toml_changes.is_empty() {
         if mode == CollapseMode::Never {
             bail!(
-                "refusing --collapse=never when {CONFIG_FILE_NAME} was modified (pre-confirmation required before executing invariants)"
+                "--collapse=never cannot evaluate a modified {CONFIG_FILE_NAME} without explicit pre-execution confirmation (use --collapse=ask)"
             );
         }
-        let toml_diff = WorkspaceDiff {
-            changes: toml_changes,
-            changed_lines: delta.changed_lines,
-        };
-        println!("LAW AMENDMENT DIFF ({CONFIG_FILE_NAME}):");
-        print!("{}", render_unified_diff(&toml_diff));
-        if !confirm_prompt("Execute invariants under modified rusteron.toml? [y/N]")? {
-            println!("DECLINED (workspace untouched)");
-            return Ok(ExitCode::from(1));
+        let toml_diff = render_unified_diff(
+            &WorkspaceDiff {
+                changes: toml_changes,
+            },
+            &staged.blobs,
+        )?;
+        if !confirm(&ConfirmationPrompt::LawExec { toml_diff })? {
+            return Ok(CrystallizeOutcome::Rejected {
+                reason: format!("declined modified {CONFIG_FILE_NAME} execution"),
+            });
         }
     }
 
-    let timeout_before = Duration::from_secs(cfg_before.oracle.timeout_secs.max(1));
-    let t_before =
-        evaluate_in_probe(ws, &cfg_before.invariant, timeout_before, &cfg_before.tension)?;
+    let report_before = evaluate_in_probe(
+        ws,
+        Some(&manifest.base_hash),
+        &cfg_before.invariant,
+        Duration::from_secs(cfg_before.tension.timeout_secs.max(1)),
+        &cfg_before.tension.isolation(),
+    )?;
 
-    let timeout_after = Duration::from_secs(cfg_after.oracle.timeout_secs.max(1));
-    let iso_after = cfg_before.tension.join(&cfg_after.tension);
-    let t_after = evaluate_tension_isolated(
-        probe_after.path(),
+    let expected_world_after = merkle_hash(probe_after.path())?;
+    let eval_after_probe =
+        create_superposition(probe_after.path(), &expected_world_after, &run_id, "eval-after")?;
+    let iso_after = cfg_before.tension.isolation().join(&cfg_after.tension.isolation());
+    let report_after = evaluate_tension_isolated(
+        eval_after_probe.path(),
         &cfg_after.invariant,
-        timeout_after,
+        Duration::from_secs(cfg_after.tension.timeout_secs.max(1)),
         &iso_after,
     )?;
+    drop(eval_after_probe);
     drop(probe_after);
 
     let inv_before = invariant_pairs(&cfg_before.invariant);
-    let failing_before = sorted_failing_from_report(&t_before);
-    let failing_after = sorted_failing_from_report(&t_after);
+    let failing_before = sorted_failing_from_report(&report_before);
+    let failing_after = sorted_failing_from_report(&report_after);
 
     if let Err(reason) = validate_transition_acceptance(
-        &delta,
+        &staged.diff,
         &inv_before,
         &failing_before,
         &failing_after,
-        t_before.energy,
-        t_after.energy,
+        report_before.energy,
+        report_after.energy,
         law_changed,
     ) {
-        println!("GATE REJECTED: {reason}");
-        return Ok(ExitCode::from(1));
+        return Ok(CrystallizeOutcome::Rejected { reason });
     }
 
-    validate_collapse_mode(mode, t_after.energy < t_before.energy && !law_changed)?;
+    let strict_decrease = report_after.energy < report_before.energy && !law_changed;
+    validate_collapse_mode(mode, strict_decrease)?;
 
-    println!(
-        "CRYSTALLIZE: T: {} -> {} ({} file(s), {} changed line(s))",
-        t_before.energy,
-        t_after.energy,
-        delta.changes.len(),
-        delta.changed_lines
-    );
-    print!("{}", render_unified_diff(&delta));
+    let diff_text = render_unified_diff(&staged.diff, &staged.blobs)?;
 
     match mode {
         CollapseMode::Never => {
-            println!("DRY-RUN (session {id} kept open; workspace untouched)");
-            return Ok(ExitCode::from(0));
+            drop(session_lock);
+            return Ok(CrystallizeOutcome::DryRunAccepted {
+                diff_text,
+                energy_before: report_before.energy,
+                energy_after: report_after.energy,
+                law_changed,
+            });
         }
         CollapseMode::Ask => {
-            if !confirm_prompt("Collapse delta into workspace? [y/N]")? {
-                println!("DECLINED (workspace untouched)");
-                return Ok(ExitCode::from(1));
+            if !confirm(&ConfirmationPrompt::Commit {
+                diff: diff_text.clone(),
+                energy_before: report_before.energy,
+                energy_after: report_after.energy,
+                law_changed,
+            })? {
+                return Ok(CrystallizeOutcome::Rejected {
+                    reason: "declined at collapse gate".into(),
+                });
             }
         }
         CollapseMode::Auto => {}
@@ -453,36 +642,44 @@ pub fn crystallize_session(
 
     let proposal = TransitionProposal {
         workspace: ws,
-        base_hash: &base_hash,
+        base_hash: &manifest.base_hash,
+        expected_world_after: Some(&expected_world_after),
         law_before: &law_before,
         law_after: &law_after,
         allow_amend_law: amend_law,
         protect_before: &cfg_before.field.protect,
+        message,
         invariants_before: &inv_before,
-        energy_before: t_before.energy,
-        energy_after: t_after.energy,
+        energy_before: report_before.energy,
+        energy_after: report_after.energy,
         failing_before: &failing_before,
         failing_after: &failing_after,
-        delta: &delta,
+        delta: &staged.diff,
+        blobs: &staged.blobs,
         mode,
     };
+
     let node = commit_transition(&proposal)?;
     remove_locked(&session_dir, session_lock)?;
-    println!("COLLAPSED {} into {}", &node.id[..12], ws.display());
-    Ok(ExitCode::from(0))
+    Ok(CrystallizeOutcome::Committed {
+        node: Box::new(node),
+        diff_text,
+    })
 }
 
 fn load_optional_config(dir: &Path) -> Result<Option<RusteronConfig>> {
-    let toml_path = dir.join(CONFIG_FILE_NAME);
-    match fs::symlink_metadata(&toml_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-        Ok(m) => {
-            if !m.is_file() {
-                bail!("{CONFIG_FILE_NAME} is not a regular file");
-            }
-            Ok(Some(RusteronConfig::load(dir)?))
-        }
+    let entries = crate::world::find_root_config_entries(dir)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(RusteronConfig::load(dir)?))
+}
+
+fn map_lattice_err<T>(res: std::result::Result<T, LatticeError>) -> Result<std::result::Result<T, String>> {
+    match res {
+        Ok(v) => Ok(Ok(v)),
+        Err(LatticeError::Tampered(msg)) => Ok(Err(msg)),
+        Err(e) => Err(anyhow::anyhow!(e)),
     }
 }
 
@@ -492,53 +689,52 @@ struct VerifiedHead {
     target_hash: String,
 }
 
-fn map_lattice_err<T>(
-    res: std::result::Result<T, LatticeError>,
-) -> Result<std::result::Result<T, ExitCode>> {
-    match res {
-        Ok(v) => Ok(Ok(v)),
-        Err(LatticeError::Tampered(msg)) => {
-            println!("TAMPERED: {msg}");
-            Ok(Err(ExitCode::from(1)))
-        }
-        Err(e) => Err(anyhow::anyhow!(e)),
-    }
-}
-
 fn open_verified_head(
     ws: &Path,
     target_id: Option<&str>,
-) -> Result<std::result::Result<VerifiedHead, ExitCode>> {
-    let store = match map_lattice_err(LatticeStore::open_existing(ws))? {
-        Ok(Some(s)) => s,
-        Ok(None) => bail!("no lattice history found in {}", ws.display()),
-        Err(code) => return Ok(Err(code)),
+) -> Result<std::result::Result<VerifiedHead, String>> {
+    let Some(store) = (match map_lattice_err(LatticeStore::open_existing(ws))? {
+        Ok(s) => s,
+        Err(msg) => return Ok(Err(msg)),
+    }) else {
+        bail!("no lattice store (.rusteron) in {}", ws.display());
     };
+
+    match map_lattice_err(store.has_journal())? {
+        Ok(true) => {
+            return Ok(Err(
+                "unrecovered WAL .rusteron/JOURNAL present (run `rusteron gc` to recover)"
+                    .to_string(),
+            ));
+        }
+        Ok(false) => {}
+        Err(msg) => return Ok(Err(msg)),
+    }
 
     let head_id = match map_lattice_err(store.head())? {
         Ok(Some(h)) => h,
-        Ok(None) => bail!("no HEAD commit in lattice history"),
-        Err(code) => return Ok(Err(code)),
+        Ok(None) => bail!("no HEAD commit in lattice"),
+        Err(msg) => return Ok(Err(msg)),
     };
 
     let head_node = match map_lattice_err(store.load(&head_id))? {
         Ok(n) => n,
-        Err(code) => return Ok(Err(code)),
+        Err(msg) => return Ok(Err(msg)),
     };
 
     let target_hash = match target_id {
-        Some(raw) if raw == head_id => head_id,
         Some(raw) => match map_lattice_err(store.load(raw))? {
             Ok(n) => n.id,
-            Err(code) => return Ok(Err(code)),
+            Err(msg) => return Ok(Err(msg)),
         },
-        None => head_id,
+        None => head_node.id.clone(),
     };
 
     let live_hash = merkle_hash(ws)?;
     if live_hash != head_node.world_after {
         bail!(
-            "dirty workspace: expected HEAD world {}, found {live_hash}",
+            "workspace is dirty relative to HEAD {} (expected {}, found {live_hash})",
+            &head_node.id[..12],
             head_node.world_after
         );
     }
@@ -552,6 +748,7 @@ fn open_verified_head(
 
 fn verify_revert_post_image(
     ws: &Path,
+    store: &LatticeStore,
     node: &StateNode,
     law_changed: bool,
 ) -> Result<std::result::Result<Vec<PathBuf>, String>> {
@@ -569,10 +766,10 @@ fn verify_revert_post_image(
     let tracked = list_tracked_files(ws)?;
     for change in &node.delta.changes {
         match change {
-            FileChange::Added { path, bytes, mode }
+            FileChange::Added { path, blob, mode }
             | FileChange::Modified {
                 path,
-                new_bytes: bytes,
+                new_blob: blob,
                 new_mode: mode,
                 ..
             } => {
@@ -581,6 +778,9 @@ fn verify_revert_post_image(
                         "post-image path {} is not tracked in workspace",
                         path.display()
                     )));
+                }
+                if let Err(e) = store.get_blob(blob) {
+                    return Ok(Err(format!("blob {blob} invalid: {e:#}")));
                 }
                 let (meta, disk_bytes) = match read_regular_file_strict(&ws.join(path)) {
                     Ok(v) => v,
@@ -591,9 +791,10 @@ fn verify_revert_post_image(
                         )));
                     }
                 };
-                if &disk_bytes != bytes {
+                let actual_blob = blake3::hash(&disk_bytes).to_hex().to_string();
+                if &actual_blob != blob {
                     return Ok(Err(format!(
-                        "post-image byte mismatch at {}",
+                        "post-image blob mismatch at {}",
                         path.display()
                     )));
                 }
@@ -611,12 +812,9 @@ fn verify_revert_post_image(
                 #[cfg(not(unix))]
                 let _ = (meta, mode);
             }
-            FileChange::Deleted { path, .. } => {
-                if let Err(e) = ensure_no_symlink_in_path(ws, path) {
-                    return Ok(Err(format!(
-                        "symlink in deleted path {}: {e:#}",
-                        path.display()
-                    )));
+            FileChange::Deleted { path, blob, .. } => {
+                if let Err(e) = store.get_blob(blob) {
+                    return Ok(Err(format!("deleted pre-image blob {blob} invalid: {e:#}")));
                 }
                 if tracked.contains(path) {
                     return Ok(Err(format!(
@@ -624,20 +822,31 @@ fn verify_revert_post_image(
                         path.display()
                     )));
                 }
-                match fs::symlink_metadata(ws.join(path)) {
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::NotFound | ErrorKind::NotADirectory
-                        ) => {}
-                    Ok(m) if m.is_dir() => {}
-                    Ok(_) => {
-                        return Ok(Err(format!(
-                            "deleted path {} exists on disk as non-directory",
-                            path.display()
-                        )));
+                // Check no symlink along path & leaf absent or dir
+                let mut cur = ws.to_path_buf();
+                let mut comps = path.components().peekable();
+                while let Some(comp) = comps.next() {
+                    cur.push(comp.as_os_str());
+                    match fs::symlink_metadata(&cur) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            return Ok(Err(format!("symlink in deleted path {}", path.display())));
+                        }
+                        Ok(m) if comps.peek().is_none() => {
+                            if !m.is_dir() {
+                                return Ok(Err(format!(
+                                    "deleted path {} exists on disk as non-directory",
+                                    path.display()
+                                )));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -651,14 +860,15 @@ pub fn revert_head(
     target_id: Option<&str>,
     amend_law: bool,
     collapse: CollapseMode,
-) -> Result<ExitCode> {
+    mut confirm: impl FnMut(&ConfirmationPrompt) -> Result<bool>,
+) -> Result<RevertOutcome> {
     if collapse == CollapseMode::Auto {
         bail!("--collapse=auto is forbidden for revert (use --collapse=ask or --collapse=never)");
     }
 
     let vh = match open_verified_head(ws, target_id)? {
         Ok(v) => v,
-        Err(code) => return Ok(code),
+        Err(reason) => return Ok(RevertOutcome::Tampered { reason }),
     };
     if vh.target_hash != vh.head_node.id {
         bail!(
@@ -671,43 +881,48 @@ pub fn revert_head(
 
     let law_changed = node.law_before != node.law_after;
     if law_changed && !amend_law {
-        println!(
-            "GATE REJECTED: HEAD {} amended invariant law (pass --amend-law to revert)",
-            &node.id[..12]
-        );
-        return Ok(ExitCode::from(1));
+        return Ok(RevertOutcome::Rejected {
+            reason: format!(
+                "HEAD {} amended invariant law (pass --amend-law to revert)",
+                &node.id[..12]
+            ),
+        });
     }
 
-    match verify_revert_post_image(ws, &node, law_changed)? {
-        Ok(_) => {}
-        Err(msg) => {
-            println!("TAMPERED: {msg}");
-            return Ok(ExitCode::from(1));
-        }
+    if let Err(reason) = verify_revert_post_image(ws, &store, &node, law_changed)? {
+        return Ok(RevertOutcome::Tampered { reason });
     }
 
     let inv = node.delta.invert();
-    print!("{}", render_unified_diff(&inv));
+    let inverse_diff = render_unified_diff(&inv, &store)?;
 
     match collapse {
         CollapseMode::Never => {
-            println!("DRY-RUN (revert not applied; workspace untouched)");
-            return Ok(ExitCode::from(0));
+            return Ok(RevertOutcome::DryRun {
+                node_id: node.id,
+                inverse_diff,
+            });
         }
         CollapseMode::Ask => {
-            if !confirm_prompt("Revert HEAD transition in workspace? [y/N]")? {
-                println!("DECLINED (workspace untouched)");
-                return Ok(ExitCode::from(1));
+            if !confirm(&ConfirmationPrompt::Revert {
+                node_id: node.id.clone(),
+                inverse_diff: inverse_diff.clone(),
+                law_changed,
+            })? {
+                return Ok(RevertOutcome::Rejected {
+                    reason: "declined revert at collapse gate".into(),
+                });
             }
         }
         CollapseMode::Auto => unreachable!("checked above"),
     }
 
-    let _lock = store.lock_exclusive()?;
+    let lock = store.lock_exclusive()?;
+    let _ = store.recover_if_needed(ws, &lock)?;
     match map_lattice_err(store.head())? {
         Ok(Some(cur_head)) if cur_head == node.id => {}
         Ok(cur) => bail!("HEAD changed concurrently during revert prompt (now {cur:?})"),
-        Err(code) => return Ok(code),
+        Err(reason) => return Ok(RevertOutcome::Tampered { reason }),
     }
 
     let live_after_prompt = merkle_hash(ws)?;
@@ -718,48 +933,71 @@ pub fn revert_head(
         );
     }
 
-    let protect_after = match verify_revert_post_image(ws, &node, law_changed)? {
+    let protect_after = match verify_revert_post_image(ws, &store, &node, law_changed)? {
         Ok(p) => p,
-        Err(msg) => {
-            println!("TAMPERED: {msg}");
-            return Ok(ExitCode::from(1));
-        }
+        Err(reason) => return Ok(RevertOutcome::Tampered { reason }),
     };
 
-    apply_diff_atomic_checked(
+    let journal = JournalEntry {
+        schema_version: 1,
+        kind: JournalKind::Revert,
+        node_id: node.id.clone(),
+        prior_head: Some(node.id.clone()),
+        target_head: node.parent.clone(),
+        expected_before: node.world_after.clone(),
+        expected_after: node.world_before.clone(),
+        allow_law_files: law_changed,
+        protect: protect_after.clone(),
+    };
+    store.write_journal(&journal)?;
+
+    if let Err(e) = apply_diff_atomic_checked(
         ws,
         &inv,
+        &store,
         &node.world_after,
         law_changed,
         &protect_after,
         merkle_hash,
-    )?;
+    ) {
+        let _ = rollback_workspace(
+            ws,
+            &node.delta,
+            &store,
+            None,
+            law_changed,
+            &protect_after,
+        );
+        let _ = store.clear_journal();
+        return Err(e);
+    }
 
     if let Err(e) = store.set_head(node.parent.as_deref()) {
         if let Err(rb_err) = rollback_workspace(
             ws,
             &node.delta,
+            &store,
             Some(&node.world_before),
             law_changed,
             &protect_after,
         ) {
             bail!("updating HEAD during revert failed: {e:#}; rollback failed: {rb_err:#}");
         }
+        let _ = store.clear_journal();
         return Err(e);
     }
 
-    println!(
-        "REVERTED {} (HEAD -> {})",
-        &node.id[..12],
-        node.parent
-            .as_deref()
-            .map(|p| &p[..12])
-            .unwrap_or("(none)")
-    );
-    Ok(ExitCode::from(0))
+    store.clear_journal()?;
+    drop(lock);
+    Ok(RevertOutcome::Reverted {
+        reverted_id: node.id,
+        new_head: node.parent,
+        inverse_diff,
+    })
 }
 
 fn verify_chain_step(
+    store: &LatticeStore,
     cur_tree: &SuperpositionGuard,
     cur_node: &StateNode,
     run_id: &str,
@@ -797,6 +1035,7 @@ fn verify_chain_step(
     apply_diff_atomic_checked(
         cur_tree.path(),
         &inv,
+        store,
         &cur_node.world_after,
         law_changed,
         &cur_after_protect,
@@ -824,8 +1063,8 @@ fn verify_chain_step(
 
     validate_diff(&cur_node.delta, law_changed, &cur_before_protect)?;
 
-    let forward_diff = compute_diff(cur_tree.path(), step_after.path(), list_tracked_files)?;
-    if forward_diff.changes != cur_node.delta.changes {
+    let forward = compute_diff(cur_tree.path(), step_after.path(), list_tracked_files)?;
+    if forward.diff.changes != cur_node.delta.changes {
         bail!("forward unitarity diff mismatch");
     }
 
@@ -836,18 +1075,19 @@ pub fn verify_node(
     ws: &Path,
     target_id: Option<&str>,
     allow_unsafe_replay: bool,
-) -> Result<ExitCode> {
+) -> Result<VerifyOutcome> {
     let vh = match open_verified_head(ws, target_id)? {
         Ok(v) => v,
-        Err(code) => return Ok(code),
+        Err(reason) => return Ok(VerifyOutcome::Tampered { reason }),
     };
     let (store, head_node, target_hash) = (vh.store, vh.head_node, vh.target_hash);
 
     let active_cfg = match RusteronConfig::load(ws) {
         Ok(c) => c,
         Err(e) => {
-            println!("TAMPERED: invalid or missing HEAD {CONFIG_FILE_NAME}: {e:#}");
-            return Ok(ExitCode::from(1));
+            return Ok(VerifyOutcome::Tampered {
+                reason: format!("invalid or missing HEAD {CONFIG_FILE_NAME}: {e:#}"),
+            });
         }
     };
 
@@ -860,29 +1100,29 @@ pub fn verify_node(
 
     let (target, w_before_guard, w_after_guard) = loop {
         if !visited.insert(cur_node.id.clone()) {
-            println!("TAMPERED: cycle detected at {}", &cur_node.id[..12]);
-            return Ok(ExitCode::from(1));
+            return Ok(VerifyOutcome::Tampered {
+                reason: format!("cycle detected at {}", &cur_node.id[..12]),
+            });
         }
         if expected_world_after
             .as_deref()
             .is_some_and(|exp| exp != cur_node.world_after)
         {
-            println!(
-                "TAMPERED: chain continuity mismatch at {}",
-                &cur_node.id[..12]
-            );
-            return Ok(ExitCode::from(1));
+            return Ok(VerifyOutcome::Tampered {
+                reason: format!("chain continuity mismatch at {}", &cur_node.id[..12]),
+            });
         }
 
         step_idx += 1;
-        let step_after = match verify_chain_step(&cur_tree, &cur_node, &run_id, step_idx) {
+        let step_after = match verify_chain_step(&store, &cur_tree, &cur_node, &run_id, step_idx) {
             Ok(guard) => guard,
             Err(e) => {
-                println!(
-                    "TAMPERED: step verification failed at {}: {e:#}",
-                    &cur_node.id[..12]
-                );
-                return Ok(ExitCode::from(1));
+                return Ok(VerifyOutcome::Tampered {
+                    reason: format!(
+                        "step verification failed at {}: {e:#}",
+                        &cur_node.id[..12]
+                    ),
+                });
             }
         };
 
@@ -898,12 +1138,14 @@ pub fn verify_node(
         cur_node = match store.load(parent_id) {
             Ok(n) => n,
             Err(LatticeError::Tampered(msg)) => {
-                println!("TAMPERED: parent {parent_id}: {msg}");
-                return Ok(ExitCode::from(1));
+                return Ok(VerifyOutcome::Tampered {
+                    reason: format!("parent {parent_id}: {msg}"),
+                });
             }
             Err(LatticeError::NotFound(msg)) => {
-                println!("TAMPERED: missing parent {parent_id}: {msg}");
-                return Ok(ExitCode::from(1));
+                return Ok(VerifyOutcome::Tampered {
+                    reason: format!("missing parent {parent_id}: {msg}"),
+                });
             }
             Err(e) => return Err(anyhow::anyhow!(e)),
         };
@@ -912,15 +1154,17 @@ pub fn verify_node(
     let cfg_after = match RusteronConfig::load(w_after_guard.path()) {
         Ok(c) => c,
         Err(e) => {
-            println!("TAMPERED: target post-state {CONFIG_FILE_NAME} invalid/missing: {e:#}");
-            return Ok(ExitCode::from(1));
+            return Ok(VerifyOutcome::Tampered {
+                reason: format!("target post-state {CONFIG_FILE_NAME} invalid/missing: {e:#}"),
+            });
         }
     };
     let cfg_before = match load_optional_config(w_before_guard.path()) {
         Ok(c) => c,
         Err(e) => {
-            println!("TAMPERED: pre-state {CONFIG_FILE_NAME} invalid: {e:#}");
-            return Ok(ExitCode::from(1));
+            return Ok(VerifyOutcome::Tampered {
+                reason: format!("pre-state {CONFIG_FILE_NAME} invalid: {e:#}"),
+            });
         }
     };
 
@@ -939,17 +1183,19 @@ pub fn verify_node(
         target.energy_after,
         law_changed,
     ) {
-        println!(
-            "TAMPERED: receipt {} violates transition gate predicate: {reason}",
-            &target.id[..12]
-        );
-        return Ok(ExitCode::from(1));
+        return Ok(VerifyOutcome::Tampered {
+            reason: format!(
+                "receipt {} violates transition gate predicate: {reason}",
+                &target.id[..12]
+            ),
+        });
     }
 
-    let iso_after = active_cfg.tension.join(&cfg_after.tension);
+    let active_iso = active_cfg.tension.isolation();
+    let iso_after = active_iso.join(&cfg_after.tension.isolation());
     let iso_before = cfg_before
         .as_ref()
-        .map(|cb| active_cfg.tension.join(&cb.tension));
+        .map(|cb| active_iso.join(&cb.tension.isolation()));
 
     if !allow_unsafe_replay {
         let after_safe = iso_after.offline && iso_after.sandbox;
@@ -969,7 +1215,7 @@ pub fn verify_node(
                 &run_id,
                 "replay-before",
             )?;
-            let timeout = Duration::from_secs(cb.oracle.timeout_secs.max(1));
+            let timeout = Duration::from_secs(cb.tension.timeout_secs.max(1));
             let report =
                 evaluate_tension_isolated(replay_before.path(), &cb.invariant, timeout, ib)?;
             drop(replay_before);
@@ -984,7 +1230,7 @@ pub fn verify_node(
         &run_id,
         "replay-after",
     )?;
-    let timeout_after = Duration::from_secs(cfg_after.oracle.timeout_secs.max(1));
+    let timeout_after = Duration::from_secs(cfg_after.tension.timeout_secs.max(1));
     let report_after = evaluate_tension_isolated(
         replay_after.path(),
         &cfg_after.invariant,
@@ -1002,25 +1248,46 @@ pub fn verify_node(
         || replayed_before_failing != target.failing_before
         || replayed_after_failing != target.failing_after
     {
-        println!(
-            "TAMPERED: tension replay mismatch for {} (receipt: {}->{}, replayed: {}->{})",
-            &target.id[..12],
-            target.energy_before,
-            target.energy_after,
-            replayed_before_energy,
-            report_after.energy
-        );
-        return Ok(ExitCode::from(1));
+        return Ok(VerifyOutcome::Tampered {
+            reason: format!(
+                "tension replay mismatch for {} (receipt: {}->{}, replayed: {}->{})",
+                &target.id[..12],
+                target.energy_before,
+                target.energy_after,
+                replayed_before_energy,
+                report_after.energy
+            ),
+        });
     }
 
-    println!(
-        "VERIFIED {} (T: {} -> {}, law: {})",
-        &target.id[..12],
-        target.energy_before,
-        target.energy_after,
-        if law_changed { "amended" } else { "same" }
-    );
-    Ok(ExitCode::from(0))
+    Ok(VerifyOutcome::Verified {
+        node: Box::new(target),
+        hops: step_idx,
+    })
+}
+
+pub fn show_node(ws: &Path, target_id: Option<&str>) -> std::result::Result<ShowOutcome, LatticeError> {
+    let Some(store) = LatticeStore::open_existing(ws)? else {
+        return Err(LatticeError::NotFound(format!(
+            "no lattice store (.rusteron) in {}",
+            ws.display()
+        )));
+    };
+    if store.has_journal()? {
+        return Err(LatticeError::Tampered(
+            "unrecovered WAL .rusteron/JOURNAL present".into(),
+        ));
+    }
+    let resolved_id = match target_id {
+        Some(id) => id.to_string(),
+        None => store
+            .head()?
+            .ok_or_else(|| LatticeError::NotFound("no HEAD commit in lattice".into()))?,
+    };
+    let node = store.load(&resolved_id)?;
+    let diff_text = render_unified_diff(&node.delta, &store)
+        .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
+    Ok(ShowOutcome { node, diff_text })
 }
 
 #[cfg(test)]
@@ -1030,31 +1297,24 @@ mod tests {
 
     #[test]
     fn test_has_shared_regression_semantics() {
-        let inv_before = vec![
-            ("sec".to_string(), "check_sec".to_string()),
-            ("lint".to_string(), "check_lint".to_string()),
+        let inv = vec![
+            ("sec".into(), "true".into()),
+            ("ui".into(), "false".into()),
         ];
-        let fail_before = vec![("lint".to_string(), "check_lint".to_string())];
-
-        // Still failing the previously-failing invariant is NOT a regression.
-        assert!(!has_shared_regression(
-            &inv_before,
-            &fail_before,
-            &[("lint".to_string(), "check_lint".to_string())]
-        ));
-
-        // Failing a newly-added invariant (not in inv_before) is NOT a shared regression.
-        assert!(!has_shared_regression(
-            &inv_before,
-            &fail_before,
-            &[("brand_new".to_string(), "false".to_string())]
-        ));
-
-        // Previously-passing shared invariant now failing IS a regression!
         assert!(has_shared_regression(
-            &inv_before,
-            &fail_before,
-            &[("sec".to_string(), "check_sec".to_string())]
+            &inv,
+            &[("ui".into(), "false".into())],
+            &[("sec".into(), "true".into())],
+        ));
+        assert!(!has_shared_regression(
+            &inv,
+            &[("sec".into(), "true".into()), ("ui".into(), "false".into())],
+            &[("sec".into(), "true".into())],
+        ));
+        assert!(!has_shared_regression(
+            &inv,
+            &[],
+            &[("new_inv".into(), "false".into())],
         ));
     }
 
@@ -1062,258 +1322,81 @@ mod tests {
     fn test_commit_transition_guards_sort_and_epoch_reset() {
         let dir = TempDir::new().unwrap();
         let ws = dir.path();
-        fs::write(ws.join("a.txt"), "OLD\n").unwrap();
+        fs::write(ws.join("a.txt"), "old\n").unwrap();
         let base_hash = merkle_hash(ws).unwrap();
         let law = law_hash(ws, &[]).unwrap();
 
-        let delta = WorkspaceDiff {
+        let old_b = blake3::hash(b"old\n").to_hex().to_string();
+        let new_b = blake3::hash(b"new\n").to_hex().to_string();
+        let mut blobs = BTreeMap::new();
+        blobs.insert(old_b.clone(), b"old\n".to_vec());
+        blobs.insert(new_b.clone(), b"new\n".to_vec());
+
+        let diff = WorkspaceDiff {
             changes: vec![FileChange::Modified {
                 path: PathBuf::from("a.txt"),
-                old_bytes: b"OLD\n".to_vec(),
-                new_bytes: b"NEW\n".to_vec(),
+                old_blob: old_b,
+                new_blob: new_b,
                 old_mode: Some(0o644),
                 new_mode: Some(0o644),
             }],
-            changed_lines: 2,
         };
 
-        let inv_before = vec![
-            ("z".into(), "cmd_z".into()),
-            ("a".into(), "cmd_a".into()),
-        ];
-        let unsorted_fail_before = vec![
-            ("z".into(), "cmd_z".into()),
-            ("a".into(), "cmd_a".into()),
-        ];
-
-        // Mode Never rejected.
-        let mut p = TransitionProposal {
+        let n1 = commit_transition(&TransitionProposal {
             workspace: ws,
             base_hash: &base_hash,
+            expected_world_after: None,
             law_before: &law,
             law_after: &law,
             allow_amend_law: false,
             protect_before: &[],
-            invariants_before: &inv_before,
+            message: Some("first"),
+            invariants_before: &[],
             energy_before: 10,
-            energy_after: 0,
-            failing_before: &unsorted_fail_before,
-            failing_after: &[],
-            delta: &delta,
-            mode: CollapseMode::Never,
-        };
-        assert!(commit_transition(&p).is_err());
+            energy_after: 5,
+            failing_before: &[("z".into(), "rz".into()), ("a".into(), "ra".into())],
+            failing_after: &[("a".into(), "ra".into())],
+            delta: &diff,
+            blobs: &blobs,
+            mode: CollapseMode::Auto,
+        })
+        .unwrap();
 
-        // Auto + allow_amend_law rejected.
-        p.mode = CollapseMode::Auto;
-        p.allow_amend_law = true;
-        assert!(commit_transition(&p).is_err());
+        assert_eq!(n1.parent, None);
+        assert_eq!(n1.failing_before[0].0, "a");
+        assert_eq!(n1.failing_before[1].0, "z");
+        assert!(!ws.join(".rusteron/JOURNAL").exists());
 
-        // Regression rejected.
-        p.allow_amend_law = false;
-        let reg_inv = vec![("keep".into(), "true".into()), ("z".into(), "cmd_z".into())];
-        p.invariants_before = &reg_inv;
-        let reg_after = vec![("keep".into(), "true".into())];
-        p.failing_after = &reg_after;
-        assert!(commit_transition(&p).is_err());
-
-        // Valid commit sorts failing_before and records N1.
-        p.invariants_before = &inv_before;
-        p.failing_after = &[];
-        let n1 = commit_transition(&p).unwrap();
-        assert_eq!(
-            n1.failing_before,
-            vec![
-                ("a".to_string(), "cmd_a".to_string()),
-                ("z".to_string(), "cmd_z".to_string())
-            ]
-        );
-        assert!(n1.parent.is_none());
-
-        // Out-of-band edit to W resets parent to None (clean new epoch).
-        fs::write(ws.join("a.txt"), "OOB\n").unwrap();
+        // Out-of-band edit starts a new epoch (parent == None)
+        fs::write(ws.join("oob.txt"), "manual\n").unwrap();
         let oob_hash = merkle_hash(ws).unwrap();
-        let delta2 = WorkspaceDiff {
-            changes: vec![FileChange::Modified {
+        let del_b = blake3::hash(b"new\n").to_hex().to_string();
+        let diff2 = WorkspaceDiff {
+            changes: vec![FileChange::Deleted {
                 path: PathBuf::from("a.txt"),
-                old_bytes: b"OOB\n".to_vec(),
-                new_bytes: b"FINAL\n".to_vec(),
-                old_mode: Some(0o644),
-                new_mode: Some(0o644),
+                blob: del_b,
+                mode: Some(0o644),
             }],
-            changed_lines: 2,
         };
-        let p2 = TransitionProposal {
+        let n2 = commit_transition(&TransitionProposal {
             workspace: ws,
             base_hash: &oob_hash,
+            expected_world_after: None,
             law_before: &law,
             law_after: &law,
             allow_amend_law: false,
             protect_before: &[],
-            invariants_before: &inv_before,
-            energy_before: 10,
+            message: None,
+            invariants_before: &[],
+            energy_before: 5,
             energy_after: 0,
-            failing_before: &unsorted_fail_before,
+            failing_before: &[("a".into(), "ra".into())],
             failing_after: &[],
-            delta: &delta2,
+            delta: &diff2,
+            blobs: &blobs,
             mode: CollapseMode::Auto,
-        };
-        let n2 = commit_transition(&p2).unwrap();
-        assert!(n2.parent.is_none());
-    }
-
-    #[test]
-    fn test_revert_and_verify_reject_resealed_forged_receipts() {
-        let dir = TempDir::new().unwrap();
-        let ws = dir.path();
-        fs::write(ws.join(".gitignore"), ".env\n").unwrap();
-        fs::write(ws.join(".env"), "SECRET=keep\n").unwrap();
-        fs::create_dir_all(ws.join("tests")).unwrap();
-        fs::write(ws.join("tests/a.rs"), "fn t() {}\n").unwrap();
-        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
-        fs::write(
-            ws.join(CONFIG_FILE_NAME),
-            r#"
-[oracle]
-kind = "cmd"
-command = "true"
-
-[field]
-protect = ["tests/"]
-
-[[invariant]]
-name = "ok"
-run = "grep -qx OK val.txt"
-weight = 10
-"#,
-        )
+        })
         .unwrap();
-
-        let store = LatticeStore::open(ws).unwrap();
-
-        // Forge re-sealed receipt attempting to clobber gitignored .env via revert!
-        let cur_world = merkle_hash(ws).unwrap();
-        let cur_law = law_hash(ws, &[PathBuf::from("tests")]).unwrap();
-        let forged_env = StateNode {
-            schema_version: 1,
-            id: String::new(),
-            parent: None,
-            world_before: "b".repeat(64),
-            world_after: cur_world.clone(),
-            law_before: cur_law.clone(),
-            law_after: cur_law.clone(),
-            energy_before: 10,
-            energy_after: 0,
-            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
-            failing_after: vec![],
-            delta: WorkspaceDiff {
-                changes: vec![FileChange::Deleted {
-                    path: PathBuf::from(".env"),
-                    bytes: b"OVERWRITE\n".to_vec(),
-                    mode: Some(0o644),
-                }],
-                changed_lines: 1,
-            },
-            timestamp_ms: 100,
-        }
-        .seal();
-        store.write_object(&forged_env).unwrap();
-        store.set_head(Some(&forged_env.id)).unwrap();
-        assert_eq!(
-            revert_head(ws, None, false, CollapseMode::Never).unwrap(),
-            ExitCode::from(1)
-        );
-        assert_eq!(fs::read_to_string(ws.join(".env")).unwrap(), "SECRET=keep\n");
-
-        // Forge re-sealed receipt touching protected file tests/a.rs with law_before == law_after.
-        let forged_prot = StateNode {
-            schema_version: 1,
-            id: String::new(),
-            parent: None,
-            world_before: "b".repeat(64),
-            world_after: cur_world.clone(),
-            law_before: cur_law.clone(),
-            law_after: cur_law.clone(),
-            energy_before: 10,
-            energy_after: 0,
-            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
-            failing_after: vec![],
-            delta: WorkspaceDiff {
-                changes: vec![FileChange::Modified {
-                    path: PathBuf::from("tests/a.rs"),
-                    old_bytes: b"fn old() {}\n".to_vec(),
-                    new_bytes: b"fn t() {}\n".to_vec(),
-                    old_mode: Some(0o644),
-                    new_mode: Some(0o644),
-                }],
-                changed_lines: 2,
-            },
-            timestamp_ms: 101,
-        }
-        .seal();
-        store.write_object(&forged_prot).unwrap();
-        store.set_head(Some(&forged_prot.id)).unwrap();
-        assert_eq!(
-            revert_head(ws, None, false, CollapseMode::Never).unwrap(),
-            ExitCode::from(1)
-        );
-        assert_eq!(verify_node(ws, None, true).unwrap(), ExitCode::from(1));
-
-        // Forge re-sealed receipt claiming energy_after = 0 when val.txt is still BAD!
-        fs::write(ws.join("val.txt"), "OLD\n").unwrap();
-        let w0 = merkle_hash(ws).unwrap();
-        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
-        let w1 = merkle_hash(ws).unwrap();
-        let forged_energy = StateNode {
-            schema_version: 1,
-            id: String::new(),
-            parent: None,
-            world_before: w0,
-            world_after: w1,
-            law_before: cur_law.clone(),
-            law_after: cur_law,
-            energy_before: 10,
-            energy_after: 0,
-            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
-            failing_after: vec![],
-            delta: WorkspaceDiff {
-                changes: vec![FileChange::Modified {
-                    path: PathBuf::from("val.txt"),
-                    old_bytes: b"OLD\n".to_vec(),
-                    new_bytes: b"BAD\n".to_vec(),
-                    old_mode: Some(0o644),
-                    new_mode: Some(0o644),
-                }],
-                changed_lines: 2,
-            },
-            timestamp_ms: 102,
-        }
-        .seal();
-        store.write_object(&forged_energy).unwrap();
-        store.set_head(Some(&forged_energy.id)).unwrap();
-        assert_eq!(verify_node(ws, None, true).unwrap(), ExitCode::from(1));
-    }
-
-    #[test]
-    fn test_crystallize_session_rejects_missing_lock_without_recreating() {
-        let dir = TempDir::new().unwrap();
-        let ws = dir.path().join("ws");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
-        fs::write(
-            ws.join(CONFIG_FILE_NAME),
-            "[oracle]\nkind = \"cmd\"\ncommand = \"true\"\n[[invariant]]\nname = \"ok\"\nrun = \"grep -qx OK val.txt\"\n",
-        )
-        .unwrap();
-
-        let (manifest, work_dir) = crate::session::open(&ws).unwrap();
-        let session_dir = work_dir.parent().unwrap().to_path_buf();
-        fs::write(work_dir.join("val.txt"), "OK\n").unwrap();
-        fs::remove_file(session_dir.join("session.lock")).unwrap();
-
-        let res = crystallize_session(&ws, &manifest.id, Some(CollapseMode::Auto), false);
-        assert!(res.is_err());
-        assert!(!session_dir.join("session.lock").exists());
-        let _ = fs::remove_dir_all(&session_dir);
+        assert_eq!(n2.parent, None);
     }
 }

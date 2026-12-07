@@ -1,16 +1,19 @@
+use crate::collapse::is_valid_hash_64;
 use crate::cow::{all_cache_roots, clone_tree_cow, resolve_cache_dir};
 use crate::lattice::{
-    LockOutcome, is_valid_hash_64, lock_existing_regular_file, lock_regular_file,
-    lock_regular_file_mode, write_atomic_0600,
+    LockOutcome, lock_existing_regular_file, lock_regular_file, lock_regular_file_mode,
 };
-use crate::world::{merkle_hash, read_regular_file_strict};
+use crate::sys::{read_regular_file_strict, write_atomic_fsync};
+use crate::world::merkle_hash;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,11 +38,40 @@ pub fn validate_session_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_session_id_or_prefix(id: &str) -> Result<()> {
+    if !(8..=64).contains(&id.len())
+        || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("invalid session id {id:?}: expected 8..=64 lowercase hex characters");
+    }
+    Ok(())
+}
+
 fn generate_session_id() -> Result<String> {
-    let mut f = File::open("/dev/urandom").context("opening /dev/urandom for session id")?;
-    let mut buf = [0u8; 16];
-    f.read_exact(&mut buf)
-        .context("reading 16 random bytes from /dev/urandom")?;
+    #[cfg(unix)]
+    let buf = {
+        let mut f = File::open("/dev/urandom").context("opening /dev/urandom for session id")?;
+        let mut buf = [0u8; 16];
+        f.read_exact(&mut buf)
+            .context("reading 16 random bytes from /dev/urandom")?;
+        buf
+    };
+    #[cfg(not(unix))]
+    let buf = {
+        let mut hasher = blake3::Hasher::new();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        hasher.update(&now.to_le_bytes());
+        hasher.update(&std::process::id().to_le_bytes());
+        let stack_addr = (&now as *const u128) as usize;
+        hasher.update(&stack_addr.to_le_bytes());
+        let out = hasher.finalize();
+        let mut buf = [0u8; 16];
+        buf.copy_from_slice(&out.as_bytes()[..16]);
+        buf
+    };
     let mut hex = String::with_capacity(32);
     for b in buf {
         let _ = write!(&mut hex, "{b:02x}");
@@ -198,7 +230,7 @@ pub fn open(ws: &Path) -> Result<(SessionManifest, PathBuf)> {
             created_ms,
         };
         let bytes = serde_json::to_vec_pretty(&manifest).context("serializing session manifest")?;
-        write_atomic_0600(&session_dir.join("manifest.json"), &bytes)?;
+        write_atomic_fsync(&session_dir.join("manifest.json"), &bytes, 0o600)?;
         Ok((manifest, work_dir))
     })();
 
@@ -248,13 +280,62 @@ fn read_verified_manifest(
     Ok((manifest, work_dir))
 }
 
-pub(crate) fn resolve_session_dir(ws: &Path, id: &str) -> Result<(PathBuf, PathBuf)> {
-    validate_session_id(id)?;
+pub(crate) fn resolve_session_dir(ws: &Path, id_or_prefix: &str) -> Result<(PathBuf, String, PathBuf)> {
+    validate_session_id_or_prefix(id_or_prefix)?;
     let canonical_ws = fs::canonicalize(ws)
         .with_context(|| format!("canonicalizing workspace {}", ws.display()))?;
-    let sessions_root = resolve_cache_dir(&canonical_ws, "sessions")?;
-    let session_dir = sessions_root.join(id);
-    Ok((canonical_ws, session_dir))
+
+    let mut roots = Vec::new();
+    let mut seen_roots = HashSet::new();
+    if let Ok(primary) = resolve_cache_dir(&canonical_ws, "sessions") {
+        let key = fs::canonicalize(&primary).unwrap_or_else(|_| primary.clone());
+        if seen_roots.insert(key) {
+            roots.push(primary);
+        }
+    }
+    for r in all_cache_roots("sessions")? {
+        let key = fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+        if seen_roots.insert(key) {
+            roots.push(r);
+        }
+    }
+
+    if id_or_prefix.len() >= 16 {
+        for root in &roots {
+            let cand = root.join(id_or_prefix);
+            if fs::symlink_metadata(&cand).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                return Ok((canonical_ws, id_or_prefix.to_string(), cand));
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for root in &roots {
+        for (file_name, session_dir, _meta) in list_non_symlink_subdirs(root) {
+            let Some(id_str) = file_name.to_str() else {
+                continue;
+            };
+            if validate_session_id(id_str).is_err() || !id_str.starts_with(id_or_prefix) {
+                continue;
+            }
+            if let Ok((manifest, _)) = read_verified_manifest(&session_dir, id_str, &canonical_ws)
+                && seen_ids.insert(manifest.id.clone())
+            {
+                matches.push((manifest.id, session_dir));
+            }
+        }
+    }
+
+    match matches.len() {
+        0 => bail!("session {id_or_prefix:?} not found for workspace {}", canonical_ws.display()),
+        1 => {
+            let (full_id, dir) = matches.pop().expect("len == 1");
+            Ok((canonical_ws, full_id, dir))
+        }
+        _ => bail!("ambiguous session id prefix {id_or_prefix:?}"),
+    }
 }
 
 pub(crate) fn load_verified_under_lock(
@@ -267,8 +348,8 @@ pub(crate) fn load_verified_under_lock(
 }
 
 pub fn load(ws: &Path, id: &str) -> Result<(SessionManifest, PathBuf)> {
-    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
-    read_verified_manifest(&session_dir, id, &canonical_ws)
+    let (canonical_ws, full_id, session_dir) = resolve_session_dir(ws, id)?;
+    read_verified_manifest(&session_dir, &full_id, &canonical_ws)
 }
 
 enum GcLockState {
@@ -346,11 +427,33 @@ pub fn list(ws: &Path) -> Result<Vec<(SessionManifest, PathBuf)>> {
 }
 
 pub fn discard(ws: &Path, id: &str) -> Result<()> {
-    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
+    let (canonical_ws, full_id, session_dir) = resolve_session_dir(ws, id)?;
     let lock = lock_existing_session(&session_dir)?;
     let (_manifest, _work_dir) =
-        load_verified_under_lock(&canonical_ws, id, &session_dir, &lock)?;
+        load_verified_under_lock(&canonical_ws, &full_id, &session_dir, &lock)?;
     remove_locked(&session_dir, lock)
+}
+
+fn latest_tree_mtime(dir: &Path) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut latest = meta.modified().ok();
+    if meta.is_dir()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(child_t) = latest_tree_mtime(&p) {
+                latest = Some(match latest {
+                    Some(cur) if cur >= child_t => cur,
+                    _ => child_t,
+                });
+            }
+        }
+    }
+    latest
 }
 
 fn entry_age_secs(meta: &fs::Metadata, now: SystemTime) -> u64 {
@@ -393,13 +496,16 @@ fn gc_sessions_in_roots(roots: &[PathBuf], max_age_secs: u64, now: SystemTime) -
 
             let should_reap = match (manifest_opt, lock_absent) {
                 (Some(manifest), false) => {
+                    let work_age = latest_tree_mtime(&session_dir.join("work"))
+                        .and_then(|t| now.duration_since(t).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(dir_age);
                     let manifest_age = now_ms
                         .checked_sub(manifest.created_ms)
                         .map(|ms| (ms / 1000) as u64)
                         .unwrap_or(dir_age);
-                    !manifest.workspace.exists()
-                        || dir_age >= max_age_secs
-                        || manifest_age >= max_age_secs
+                    let effective_age = dir_age.min(work_age).min(manifest_age);
+                    !manifest.workspace.exists() || effective_age >= max_age_secs
                 }
                 _ => dir_age >= max_age_secs.max(5),
             };
@@ -567,17 +673,33 @@ mod tests {
             base_hash: "a".repeat(64),
             created_ms: 1,
         };
-        write_atomic_0600(
+        write_atomic_fsync(
             &active_sess.join("manifest.json"),
             &serde_json::to_vec(&active_manifest).unwrap(),
+            0o600,
         )
         .unwrap();
         assert_eq!(gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now()), 0);
         assert!(active_sess.exists());
 
-        // Once lock is dropped, gc(0) reaps active_sess cleanly!
+        let wait_reap = |mut f: Box<dyn FnMut() -> usize>| -> usize {
+            for _ in 0..50 {
+                let n = f();
+                if n > 0 {
+                    return n;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            0
+        };
+
+        // Once lock is dropped, gc(0) reaps active_sess cleanly (allowing brief grace if a
+        // parallel test's pre-exec fork() momentarily inherited the O_CLOEXEC fd).
         drop(active_lock);
-        assert_eq!(gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now()), 1);
+        let reaped_active = wait_reap(Box::new(|| {
+            gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now())
+        }));
+        assert_eq!(reaped_active, 1);
         assert!(!active_sess.exists());
 
         // 3. Stale unlocked run branch gets reaped and empty parents get pruned; active locked branch stays!
@@ -590,14 +712,45 @@ mod tests {
         drop(stale_lock);
         let live_lock = lock_regular_file(&run_dir.join("branch-live.lock")).unwrap();
 
-        assert_eq!(gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now()), 1);
+        let reaped_stale = wait_reap(Box::new(|| {
+            gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now())
+        }));
+        assert_eq!(reaped_stale, 1);
         assert!(!stale_branch.exists());
         assert!(live_branch.exists());
 
         drop(live_lock);
-        assert_eq!(gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now()), 1);
+        let reaped_live = wait_reap(Box::new(|| {
+            gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now())
+        }));
+        assert_eq!(reaped_live, 1);
         assert!(!run_dir.exists());
         assert!(!runs_root.join("abcdef123456").exists());
+
+        // 4. Session created in the past with recent edits inside work/ is NOT reaped by gc(60).
+        let edited_sess = sessions_root.join("00000000000000000000000000000003");
+        fs::create_dir_all(edited_sess.join("work")).unwrap();
+        let edited_lock = lock_session(&edited_sess).unwrap();
+        drop(edited_lock);
+        let edited_manifest = SessionManifest {
+            schema_version: 1,
+            id: "00000000000000000000000000000003".into(),
+            workspace: fs::canonicalize(&live_ws).unwrap(),
+            base_hash: "b".repeat(64),
+            created_ms: 1,
+        };
+        write_atomic_fsync(
+            &edited_sess.join("manifest.json"),
+            &serde_json::to_vec(&edited_manifest).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        fs::write(edited_sess.join("work/active.txt"), b"just edited").unwrap();
+        assert_eq!(
+            gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 60, SystemTime::now()),
+            0
+        );
+        assert!(edited_sess.exists());
     }
 
     #[test]
