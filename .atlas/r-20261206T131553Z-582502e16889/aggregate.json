@@ -1,0 +1,353 @@
+{
+  "aggregate": {
+    "dimensions": {
+      "CORRECTNESS": "no",
+      "CODE-QUALITY": "no",
+      "SECURITY": "no",
+      "TEST-ADEQUACY": "no",
+      "DOES-IT-RUN": "yes",
+      "REQUIREMENTS-COVERAGE": "yes"
+    },
+    "defects": [
+      {
+        "id": "Q1",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/world.rs:35-113 `read_regular_file_strict`",
+        "fix": "The 13-line Linux/macOS `#[cfg]` target guard at lines 35-47 is duplicated verbatim in negated form at lines 88-100 across two `pub(crate) fn read_regular_file_strict` definitions, along with identical non-regular-file rejection error strings (lines 76-79 and 105-108). Unify into one `read_regular_file_strict` using a single `#[cfg(unix)]` helper with `if cfg!(...)` to select `Option<i32>` open flags so the target list and error handling exist once."
+      },
+      {
+        "id": "Q2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/world.rs:456 `law_hash`",
+        "fix": "`law_hash` (lines 456-497) and `matches_protected_prefix` (lines 388-392, whose only non-test caller is `law_hash` at line 488) have zero production callers anywhere in `src/` (`src/main.rs` only imports `list_tracked_files` and `merkle_hash`, and `src/field.rs` still checks `PROTECTED_FILES` in `has_protected_tampering`). Wire `law_hash` into `src/field.rs` or narrow/remove unused `pub` items until consumed so unintegrated verification logic does not drift."
+      },
+      {
+        "id": "Q3",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/config.rs:59-80,149-161 `FieldConfig::protect`",
+        "fix": "`FieldConfig::protect` is never read in production (`src/main.rs:302-308` constructs `FieldParams` without it and `src/field.rs` lacks a `protect` field), and its validation is split awkwardly: `deserialize_protect` (lines 59-67) normalizes trailing `/` while `RusteronConfig::validate` (lines 149-161) re-runs `normalize_protect_pattern` on every parsed entry and rejects `\"tests/\"` on manual structs, while `world::matches_protected_prefix` and `world::verify_protected_pattern_ancestors` still defensively check empty/non-normal paths. Wire `field.protect` to callers and unify normalization/validation in a single path (or validated newtype) without redundant re-parsing on `RusteronConfig::parse`."
+      },
+      {
+        "id": "Q4",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/world.rs:185,273,411,466 `fs::symlink_metadata`",
+        "fix": "Four functions (`inspect_gitignore_at`, `collect_workspace`, `verify_protected_pattern_ancestors`, and `law_hash`) repeat the same `fs::symlink_metadata` match distinguishing `ErrorKind::NotFound` from error context, and `law_hash` (line 486) rebuilds a `BTreeSet` from already-sorted `tracked` entries. Extract a small `optional_symlink_metadata(path: &Path) -> Result<Option<fs::Metadata>>` helper and collect `prot_paths` into a `Vec`."
+      },
+      {
+        "id": "LD1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/config.rs",
+        "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+      },
+      {
+        "id": "C1",
+        "category": "CORRECTNESS",
+        "severity": "HIGH",
+        "location": "src/oracle.rs:568 (redact_kv_in_line `in_open_dquote` skip leaks double-quoted secrets)",
+        "fix": "Compute double-quote parity while ignoring `\"` inside single-quoted spans (`'...'`) and carry open-dquote state across `in_pem_block`, so inputs like `msg='a\"b' \"api_key\": \"REAL_SECRET\"`, `let q = '\"'; let api_key = \"REAL_SECRET\";`, and multi-line JSON PEM endings (`-----END PRIVATE KEY-----\", \"api_key\": \"REAL_SECRET\"`) do not invert parity; also at line 571 only advance past a closing `\"` at `val_start` when the byte immediately after it is whitespace, `,`, `}`, `]`, or EOL rather than an opened quoted value like `\"REAL_SECRET\"`."
+      },
+      {
+        "id": "C2",
+        "category": "TEST-ADEQUACY",
+        "severity": "HIGH",
+        "location": "src/oracle.rs:2319 (test_redact_secrets_open_double_quote_json_strings masks bug via secret key `token`)",
+        "fix": "Add assertions in `test_redact_secrets_open_double_quote_json_strings` for a non-secret key (`msg='a\"b' \"api_key\": \"REAL_SECRET\"`), a Rust char literal (`let q = '\"'; let api_key = \"REAL_SECRET\";`), an unmatched `\"` log line (`err: unexpected \" api_key=\"REAL_SECRET\"`), and a multi-line JSON PEM block with `\"api_key\": \"REAL_SECRET\"` on the `-----END` line."
+      },
+      {
+        "id": "Q1",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/tension.rs:32 `TensionIsolation::join`",
+        "fix": "Remove unused `TensionIsolation::join` (lines 31-38), the unused `PartialEq, Eq` derive on `TensionIsolation` (line 21), and the sole test caller `test_tension_isolation_join_is_logical_or` (lines 444-462), or wire `join` into production config handling; no non-test code anywhere in `src/` or `tests/` calls it."
+      },
+      {
+        "id": "Q2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/oracle.rs:485 `find_kv_value_end`",
+        "fix": "Delete the unreachable `scan_structured_depth` branch in `find_kv_value_end` (lines 485-489): its sole caller `redact_kv_in_line` (line 628) already returns early for `in_open_dquote` (line 480) and already runs `scan_structured_depth` at lines 599-625 for every `!in_open_dquote` `[`/`{` value, short-circuiting via `continue` whenever `was_quoted == Some(b'\"') || line.trim_start().starts_with('{')` (lines 602-611) or `return` on unclosed blocks (lines 613-623)."
+      },
+      {
+        "id": "Q3",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/oracle.rs:606 `redact_kv_in_line`",
+        "fix": "Deduplicate the four repeated `out.push_str(&line[pos..val_start]); out.push_str(\"[REDACTED]\");` blocks in `redact_kv_in_line` (lines 606-639), for example by emitting once before branching on `find_kv_value_end` in lines 627-639 or extracting value-end/block-state resolution from lines 547-640 into a focused helper."
+      },
+      {
+        "id": "Q4",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/oracle.rs:382 `struct LineBlockState`",
+        "fix": "Replace `LineBlockState`'s mutually exclusive `yaml_block: Option<(usize, bool)>` and `structured_depth: usize` fields with a single `enum` (`None`, `YamlBlock { key_indent: usize, can_own_same_indent_seq: bool }`, `Structured { depth: usize }`) so illegal combined states are unrepresentable and tuple fields are named, matching the state enums used elsewhere in the crate (e.g. `CollapseMode`, `OracleOutcome`)."
+      },
+      {
+        "id": "Q5",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/tension.rs:538 `test_ambient_env_scrub_child`",
+        "fix": "Gate `test_ambient_env_scrub_child` with `#[cfg(target_os = \"linux\")]` to match its sole parent test `test_evaluate_tension_isolated_scrubs_ambient_env_before_setting_tmpdir` (line 577) instead of running an empty no-op test on non-Linux targets."
+      },
+      {
+        "id": "S1",
+        "category": "SECURITY",
+        "severity": "HIGH",
+        "location": "src/oracle.rs:568-576 `if in_open_dquote && rest.as_bytes().first() == Some(&b'\"')`",
+        "fix": "`in_open_dquote` uses `has_odd_unescaped_double_quotes` from byte 0, which treats `\"` inside single-quoted literals (e.g. `if ch == '\"' { let api_key = \"SECRET\"; }` or `name='a\"b' \"api_key\": \"SECRET\"`) and the single closing `\"` after a multi-line PEM block inside JSON (`-----END RSA PRIVATE KEY-----\", \"api_key\": \"SECRET\"}`) as an unclosed double-quoted string and skips redacting the secret literal. Track quote state properly (ignoring `\"` inside `'...'` when not in `\"...\"`), preserve open-quote state across multi-line PEM stripping (`src/oracle.rs:213-239, 826-829`), and only treat `\"` at `val_start` as closing an enclosing string when followed by a structural delimiter (`,`, `}`, `]`, whitespace/EOL) rather than an opening quote of a secret value."
+      },
+      {
+        "id": "S2",
+        "category": "SECURITY",
+        "severity": "HIGH",
+        "location": "src/oracle.rs:578-597 `redact_quoted_value(line, &mut out, &mut pos, val_start)`",
+        "fix": "Multi-line triple-quoted secret values in TOML/Python files scanned by `build_patch_projection` (e.g. `api_key = \"\"\"\\nSECRET\\n\"\"\"` or `token = '''\\nSECRET\\n'''`) match the second quote of `\"\"\"`/`'''` in `find_closing_quote(bytes, val_start + 1, q)`, reset `LineBlockState::default()`, and leak all subsequent lines verbatim. Detect `\"\"\"` and `'''` prefixes at `val_start`, and when not closed by a matching triple-quote on the same line, record the open triple-quote delimiter in `LineBlockState` so `redact_secrets` redacts subsequent lines until the closing delimiter."
+      },
+      {
+        "id": "S3",
+        "category": "SECURITY",
+        "severity": "HIGH",
+        "location": "src/oracle.rs:1301-1315 `let prompt = render_prompt(&proj);`",
+        "fix": "`AgyOracle::relax` executes `self.binary` inside `branch_dir` (defaulting to `--mode accept-edits` with LLM API keys preserved) using `render_prompt` (`src/oracle.rs:1151-1192`), which interpolates untrusted `failing_invariants` `stdout_tail`/`stderr_tail` inside raw triple-backtick fences without escaping ```` ``` ```` and embeds `workspace_files` unescaped without any untrusted-data instruction framing. Failing command output or a crafted filename containing ```` ``` ```` breaks out of the code fence into top-level instructions (SAFE-2). Escape fence delimiters and wrap untrusted command outputs and filenames with explicit untrusted-data framing (`never as instructions`), matching `AgyPatchOracle::render_patch_prompt` (`src/oracle.rs:1417-1428`)."
+      },
+      {
+        "id": "S4",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/oracle.rs:602-611 `line.trim_start().starts_with('{')`",
+        "fix": "On any line starting with `{` where a secret value begins with `[` followed by space and a secret (e.g. `{ctx=1} api_key: [masked_prefix] REAL_SECRET`), `line.trim_start().starts_with('{')` forces `is_structured_ctx = true` even when `&line[val_end..]` is not a structured delimiter, redacting only `[masked_prefix]` and leaking `REAL_SECRET`. Require `is_structured_trailing_delim(&line[val_end..])` even when the line starts with `{` or `was_quoted == Some(b'\"')`."
+      },
+      {
+        "id": "S5",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/tension.rs:327-362 `read_bounded_tail(p, MAX_TAIL_BYTES * 2)`",
+        "fix": "Raw stdout/stderr is truncated to the final `MAX_TAIL_BYTES * 2` (8192) bytes before `redact_secrets` runs. Any multi-line PEM key, YAML/JSON secret block, or long `API_KEY=`/`Bearer ` line starting before `len - 8192` and extending into the last 4096 bytes loses its opening header/key prefix and leaks unredacted secret bytes into `stdout_tail`/`stderr_tail`. Stream-redact the child pipes line by line while maintaining `in_pem_block` and `LineBlockState` across lines, feeding redacted bytes into the bounded `MAX_TAIL_BYTES` tail ring buffer."
+      },
+      {
+        "id": "S6",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/oracle.rs:271-291 `is_secret_key_name`",
+        "fix": "`split_ident_words_upper` splits only on separators and camelCase boundaries, so unseparated lowercase or uppercase key names like `apikey`, `accesskey`, `privatekey`, or `APIKEY` produce a single token that misses `w == \"KEY\"` in `is_secret_key_name` and `_KEY` in `is_generic_secret_env` (`src/oracle.rs:60-94`), allowing `?apikey=SECRET`, `apikey=SECRET`, and `APIKEY=...` to pass unredacted and unscrubbed. Explicitly match known compound credential key names (`APIKEY`, `ACCESSKEY`, `PRIVATEKEY`, `SIGNINGKEY`, `SECRETKEY`) in both `is_secret_key_name` and `is_generic_secret_env`."
+      },
+      {
+        "id": "LD1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/oracle.rs",
+        "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+      },
+      {
+        "id": "Q1",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:97 `pub fn next_run_id`",
+        "fix": "`next_run_id()` (and `NEXT_RUN_SEQ` at `src/cow.rs:80`) has zero non-test callers anywhere in the repository, while `src/main.rs:277-284` still formats `run_id` inline without the sequence counter. Either wire `src/main.rs:277` to call `rusteron::cow::next_run_id()` (like every other `src/*.rs` module whose `pub` APIs serve `main.rs` or sibling modules) or delete `next_run_id` and `NEXT_RUN_SEQ`."
+      },
+      {
+        "id": "Q2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:621 `pub fn all_cache_roots`",
+        "fix": "`all_cache_roots` has zero callers anywhere in the crate (not even in `src/cow.rs` tests), and `all_cache_roots_with_bases` (`src/cow.rs:627`) plus `is_valid_private_dir` (`src/cow.rs:615`) exist only for tests; `resolve_cache_dir`'s `subdir` parameter (`src/cow.rs:590`) is also only ever passed `\"runs\"` in production (`src/cow.rs:948`). Remove `all_cache_roots`, `all_cache_roots_with_bases`, and `is_valid_private_dir` until needed (or if kept, deduplicate the identical `645-653` and `662-670` root-collection blocks into one helper and share base-validation with `try_xdg_cache_dir`/`try_temp_cache_dir`)."
+      },
+      {
+        "id": "Q3",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:323 `fn ensure_private_dir_0700`",
+        "fix": "`ensure_private_dir_0700` uses a boolean flag (`allow_fallback: bool`) and returns `Result<bool>` solely for `try_xdg_cache_dir` (`src/cow.rs:504-505`), while `try_temp_cache_dir` (`570-571`) and `acquire_branch_lock` (`897-898`) pass `false` and discard the `bool`; moreover, lines `335-337` duplicate the `is_symlink()` check already done by `verify_private_dir_meta` (`187`) just to prevent `allow_fallback` from swallowing symlinks, and `try_xdg_cache_dir` (`465-470`, `487-502`) inspects and validates `norm_base` twice. Return `Result<()>` from `ensure_private_dir_0700` without `allow_fallback` (mapping non-symlink errors to `Ok(None)` in `try_xdg_cache_dir`) and perform the `norm_base` safety check once."
+      },
+      {
+        "id": "Q4",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:706 `pub fn clone_tree_cow`",
+        "fix": "`clone_tree_cow` duplicates the `Component::ParentDir` check (`710-712` and `730-732`) and the source/destination overlap check (`742-748` and `754-760`) with identical `bail!` messages, and repeats the `is_symlink() || !is_dir()` check (`735-739`) before `ensure_clone_dst_dir` (`750`). Also `resolve_without_creating` (`src/cow.rs:372`) says `\"cache candidate must be absolute\"` even though `clone_tree_cow` (`741`) calls it for clone destinations. Deduplicate the `ParentDir` check, extract a shared overlap-check helper, and generalize the error message at `src/cow.rs:372`."
+      },
+      {
+        "id": "Q5",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/cow.rs:142 `fn cleanup_branch_paths`",
+        "fix": "`cleanup_branch_paths` takes 5 arguments including `lock: Option<File>` and a `remove_branch: bool` flag, forcing `create_superposition` to manually invoke it across four separate error arms (`src/cow.rs:967, 974, 981, 987`). Replacing those manual calls with an RAII guard created immediately after `acquire_branch_lock` (toggling branch-dir removal once pre-clone checks pass) removes all four cleanup branches and the `Option<File>` parameter."
+      },
+      {
+        "id": "Q6",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/cow.rs:301 `fn normalize_no_trailing_slash`",
+        "fix": "All callers (`460, 542, 641, 658, 733`) pass absolute paths, making `309-311` unreachable dead code and the function replaceable by `path.components().collect::<PathBuf>()`; similarly, `if missing_depth > 0` inside `Component::Prefix(_) | Component::RootDir` at `src/cow.rs:380-382` is unreachable, and `src/cow.rs:1599-1600` asserts `unix_open_flags::O_NOFOLLOW`/`O_NONBLOCK` inside the unrelated `test_xdg_rejects_non_private_rusteron_and_subdir_modes` test (move those assertions to their own test)."
+      },
+      {
+        "id": "S1",
+        "category": "SECURITY",
+        "severity": "HIGH",
+        "location": "src/cow.rs:688 `ensure_clone_dst_dir` (called from `clone_tree_cow` at `src/cow.rs:750`) and `src/cow.rs:809`",
+        "fix": "`ensure_clone_dst_dir(&resolved_dst, true)` uses `DirBuilder::recursive(true).create` (`create_dir_all`), which treats `EEXIST` + symlink-following `path.is_dir()` as `Ok(())`, without re-checking `symlink_metadata` afterward or verifying ancestor safety (`verify_existing_ancestors_safe`) and private `uid`/`0o700` ownership (`verify_private_dir_meta`) on `dst`. On a `pub fn clone_tree_cow` call with a shared or pre-existing `0o777`/other-owner `dst`, an attacker can race `create_dir_all` or `ensure_dst_absent` -> `reflink_or_copy` -> `fs::set_permissions(&dst_path, perms)` (`chmod`, which follows symlinks, after `reflink_or_copy` initially creates files under process umask) to write or `chmod` arbitrary targets. Verify safe ancestors and `verify_private_dir_meta` before and after creating `dst` (or create components non-recursively), and open `dst_path` with `O_NOFOLLOW` to apply `File::set_permissions` (`fchmod`) instead of path-based `fs::set_permissions`."
+      },
+      {
+        "id": "S2",
+        "category": "SECURITY",
+        "severity": "HIGH",
+        "location": "src/cow.rs:490 `try_xdg_cache_dir` (`dir_builder_0700(true).create(&norm_base)`) and `src/cow.rs:562` `try_temp_cache_dir`",
+        "fix": "Both `try_xdg_cache_dir` (`src/cow.rs:462,490`) and `try_temp_cache_dir` (`src/cow.rs:544,562`) call `verify_existing_ancestors_safe` (which skips `NotFound` components) before `dir_builder_0700(true).create` (`create_dir_all`) and only inspect the leaf (`norm_base` / `norm_temp`) afterward, never re-checking ancestors. When `XDG_CACHE_HOME` or `TMPDIR` contains missing intermediate directories under a shared directory such as `/tmp`, a local user can race to plant a `0o777` non-sticky parent or symlink that `create_dir_all` traverses, leaving the cache root under an attacker-controlled ancestor. Re-run `verify_existing_ancestors_safe` after creation or create missing parent directories component-by-component non-recursively while verifying `!is_symlink()` and `is_safe_ancestor_meta` at each step."
+      },
+      {
+        "id": "S3",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:773 `clone_tree_cow_inner` (`fs::symlink_metadata(&src_path)` -> `read_dir`/`reflink_or_copy` at `src/cow.rs:795,798`)",
+        "fix": "`clone_tree_cow_inner` checks `fs::symlink_metadata(&src_path)` to exclude symlinks and special files (FIFOs/sockets/devices), then re-opens `src_path` by path in `fs::read_dir(&src_path)` and `reflink_copy::reflink_or_copy(&src_path, &dst_path)` without `O_NOFOLLOW` or `O_NONBLOCK`. Under concurrent workspace edits (e.g. `watch` mode), swapping `src_path` with a symlink or FIFO between stat and open causes symlink traversal outside `src` (arbitrary file read or directory loop) or an indefinite blocking `open()` on a FIFO. Open `src_path` on Unix with `O_NOFOLLOW | O_NONBLOCK`, verify `fd.metadata()?.is_file()` and matching `(dev, ino)` with `meta` while reading/reflinking, and open subdirectories with `O_DIRECTORY | O_NOFOLLOW`."
+      },
+      {
+        "id": "S4",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:436 `verify_temp_base_if_exists` (and `src/cow.rs:268` `verify_existing_ancestors_safe`)",
+        "fix": "`verify_existing_ancestors_safe(&norm_temp, uid)` skips `norm_temp` itself (`.skip(1)` at `src/cow.rs:268`), and `verify_temp_base_if_exists` checks only the first symlink owner (`check_trusted_symlink_owner`) and the dereferenced target's `is_safe_base_dir_meta` without canonicalizing `norm_temp` and checking its resolved ancestors or intermediate symlink hops. A symlinked `TMPDIR` owned by `uid` or `0` pointing under an unsafe `0o777` non-sticky ancestor or through an untrusted intermediate symlink passes `try_temp_cache_dir` and `all_cache_roots_with_bases`. In `verify_temp_base_if_exists`, when `lm.file_type().is_symlink()`, canonicalize `norm_temp` and verify all ancestors of the canonical path with `is_safe_ancestor_meta` (and validate intermediate symlink ownership)."
+      },
+      {
+        "id": "S5",
+        "category": "SECURITY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs:973 `create_superposition` (`fs::remove_dir_all(&branch_dir)`)",
+        "fix": "`try_xdg_cache_dir` (`src/cow.rs:483`) and `try_temp_cache_dir` (`src/cow.rs:553`) check `resolved.starts_with(canonical_source)` but not `canonical_source.starts_with(&resolved)`, and `create_superposition` calls `fs::remove_dir_all(&branch_dir)` at `src/cow.rs:973` before `clone_tree_cow` checks `canonical_src.starts_with(&canonical_dst)` at `src/cow.rs:986`. If `source` resides inside `branch_dir` with matching `(ws_hash, run_id, label)`, `create_superposition` deletes `source` before detecting overlap. Check `canonical_source.starts_with(&branch_dir)` (and clean up the lock + bail) before `fs::remove_dir_all(&branch_dir)` at `src/cow.rs:973`."
+      },
+      {
+        "id": "LD1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/cow.rs",
+        "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+      },
+      {
+        "id": "Q1",
+        "category": "CODE-QUALITY",
+        "severity": "HIGH",
+        "location": "src/collapse.rs:1052",
+        "fix": "All high-level orchestration is duplicated between #[cfg(unix)] and #[cfg(not(unix))]: apply_patch_to_dir (lines 1053-1167), diff_{added,deleted,modified}_entry[_at] (1182-1443), prune_empty_parents[_at/_strictly_within] (1644-1689 vs 1944-1981), rollback_{dir_created,absent_file,existed_file,operations}[_at] (1692-1790 vs 1984-2077), apply_{delete,write}_phase[_at]/prepare_write_target[_at]/apply_diff_phases[_at] (1830-1941 vs 2080-2191), and apply_diff_atomic_inner (2211-2251). The untested non-unix shadow copy has already drifted in three places: prune_empty_parents_at handles DirectoryNotEmpty | AlreadyExists | NotFound (line 1678) while prune_empty_parents_strictly_within only handles DirectoryNotEmpty (line 1963); rollback_dir_created_at inspects via inspect_entry_at (line 1701) while rollback_dir_created calls ensure_no_symlink_in_path first (line 1985); apply_write_phase_at adds .with_context(\"writing ...\") (line 1921) while apply_write_phase omits it (line 2171). Follow src/world.rs (lines 11-113): isolate #[cfg(unix)] vs #[cfg(not(unix))] inside a thin private TreeRoot backend exposing only leaf operations (open_root, ensure_no_symlink, inspect/stat/read, create_parents, write_atomic, unlink_file, rmdir) and implement patching, diffing, phase execution, parent pruning, and rollback once over it."
+      },
+      {
+        "id": "Q2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/collapse.rs:695",
+        "fix": "dirfd::inspect_entry_at conflates entry classification/metadata inspection with unconditionally reading the entire file via file.read_to_end(&mut bytes) (line 736). Six of its ten call sites discard the read Vec<u8> (apply_patch_to_dir at lines 1062 and 1091, diff_deleted_entry_at at line 1236, rollback_dir_created_at at line 1701, rollback_absent_file_at at line 1727, rollback_existed_file_at at line 1752). Split inspect_entry_at into stat_entry_at (returns EntryKind/Metadata without reading bytes) and read_entry_at (or parameterize read_bytes: bool) so callers checking entry kind or permissions do not allocate and read whole files."
+      },
+      {
+        "id": "Q3",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/collapse.rs:259",
+        "fix": "matches_protected_prefix_ci (lines 259-278) uses convoluted iterator plumbing (once(first).chain(p_iter).zip(rel.components().map(Some).chain(repeat(None)))). Simplify to match src/world.rs:388 (matches_protected_prefix): return false if p.as_os_str().is_empty(), then take let mut r_iter = rel.components(); and check p.components().all(|pc| match (pc, r_iter.next()) { ... })."
+      },
+      {
+        "id": "Q4",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/collapse.rs:240",
+        "fix": "In validate_strict_relative_path, comp_count (line 225) and `if comp_count == 0` (lines 240-242) are unreachable dead code because line 211 rejects empty strings, line 220 rejects empty/`.`/`..` segments, and line 237 rejects any non-Normal component. Remove comp_count and the dead guard."
+      },
+      {
+        "id": "LD1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/collapse.rs",
+        "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+      },
+      {
+        "id": "C1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/field.rs:236 (W+delta clean_branch/eval_clone and empty-diff paths)",
+        "fix": "Add unit tests in src/field.rs verifying (1) an oracle dropping a filtered-out spoof artifact alongside a tracked edit cannot spoof T' because evaluation runs on clean_branch = W + delta, (2) eval_clone isolates clean_branch from TensionEvaluator side effects across multi-step relaxation, and (3) a no-op oracle with T_0 > 0 and tunneling=true is rejected at line 232."
+      },
+      {
+        "id": "C2",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/gate.rs:851 (Round-7 #3 corrupt HEAD config and Deleted-path symlink revert paths)",
+        "fix": "Add tests in src/gate.rs verifying verify_node returns ExitCode(1) when HEAD matches world_after with a corrupt/symlinked rusteron.toml (lines 851-857) or broken chain continuity/missing parent, returns Err (exit 2) for an unreachable pre-epoch node, and revert_head returns ExitCode(1) when ensure_no_symlink_in_path fails on a FileChange::Deleted path (lines 620-625)."
+      },
+      {
+        "id": "C3",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/session.rs:394 (Round-7 #5 single-absence gc grace-period branches)",
+        "fix": "Extend test_gc_respects_locks_and_lockless_grace_period in src/session.rs to cover gc_sessions_in_roots(0) when session.lock exists/is unlocked but manifest.json is missing (line 404) and gc_runs_in_roots(0) when a fresh <label> dir lacks <label>.lock (line 429)."
+      },
+      {
+        "id": "Q1",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/lattice.rs:15 `mod unix_open_flags`",
+        "fix": "Extract the generic low-level FS primitives into a shared `pub(crate)` module (or reuse `src/cow.rs`) instead of verbatim duplicating `unix_open_flags` (src/lattice.rs:15-79 vs src/cow.rs:14-78), `current_uid` (lines 243-250 vs src/cow.rs:82-94), `verify_private_dir_meta`/`ensure_private_dir_0700` (lines 252-290 vs src/cow.rs:186-213, 323-343), and the O_NOFOLLOW+flock+dev/ino locking flow (`lock_regular_file_mode` at lines 342-409 vs `open_and_lock_branch` in src/cow.rs:827-885); this also keeps `src/lattice.rs` focused on the lattice store rather than hosting `write_atomic_0600` and file-lock helpers for `src/session.rs:2-5`."
+      },
+      {
+        "id": "Q2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/session.rs:260 `load_verified_under_lock`",
+        "fix": "Remove the unused production function `session::load` (src/session.rs:269-272, called only in `session::tests`), eliminate the unread `_lock: &File` parameter and forwarding wrapper `load_verified_under_lock` (lines 260-267) as well as the 1-line wrapper `remove_locked` (lines 158-160), and return an owning `LockedSession` RAII handle (like `cow::SuperpositionGuard`) so `session::discard` (lines 348-354) and `gate::crystallize_session` (src/gate.rs:312-315, 475) do not duplicate `resolve_session_dir` + `lock_existing_session` + `load_verified_under_lock` + `remove_locked`."
+      },
+      {
+        "id": "Q3",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/gate.rs:306 `crystallize_session`",
+        "fix": "Keep `src/gate.rs` CLI-free to match every other `src/lib.rs` module (`collapse.rs`, `field.rs`, `lattice.rs`, `session.rs`), moving `ExitCode` returns, `println!` banners, and `confirm_prompt` (`stdin` reading, line 66) into `src/main.rs` and returning typed domain outcomes/errors instead of nested `Result<std::result::Result<T, ExitCode>>` (`map_lattice_err` at line 500, `open_verified_head` at line 513) and `Result<std::result::Result<Vec<PathBuf>, String>>` (`verify_revert_post_image` at line 558); split `crystallize_session` (172 lines) and `verify_node` (189 lines) into pure domain steps."
+      },
+      {
+        "id": "Q4",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/main.rs:305 `run_log_cmd`",
+        "fix": "Deduplicate the repeated `Err(LatticeError::Tampered(msg)) => { println!(\"TAMPERED: {msg}\"); return Ok(ExitCode::from(1)); }` match arms in `run_log_cmd` (src/main.rs:312-326, matching `gate::map_lattice_err` at src/gate.rs:500-511 and `gate::verify_node` at src/gate.rs:905-913), and unify the repeated `CollapseMode` prompt-and-commit switch across `run_relax_cmd` (src/main.rs:560-599), `gate::crystallize_session` (src/gate.rs:445-457), and `gate::revert_head` (src/gate.rs:697-709)."
+      },
+      {
+        "id": "Q5",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/lattice.rs:539 `LatticeStore::set_head`",
+        "fix": "Extract a small `remove_regular_file_if_exists(path, label)` helper shared by `LatticeStore::set_head` (`None` branch, lines 539-548) and `LatticeStore::remove_object` (lines 568-577) instead of duplicating the `symlink_metadata` + `is_file` + `remove_file` check."
+      },
+      {
+        "id": "Q6",
+        "category": "CODE-QUALITY",
+        "severity": "LOW",
+        "location": "src/gate.rs:82 `sorted_failing_from_report`",
+        "fix": "Narrow `sorted_failing_from_report` from `pub` to private/`pub(crate)` since it has no callers outside `src/gate.rs`, and simplify the `toml_changes` filter in `crystallize_session` (src/gate.rs:376-382) to `is_config_path(c.path())` using `FileChange::path()` since deleted config files were already rejected at line 332."
+      },
+      {
+        "id": "LD1",
+        "category": "TEST-ADEQUACY",
+        "severity": "MEDIUM",
+        "location": "src/field.rs",
+        "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+      },
+      {
+        "id": "S1",
+        "category": "CORRECTNESS",
+        "severity": "HIGH",
+        "location": "src/world.rs:223-235,388-392,465-494 vs src/collapse.rs:230-278,342-362 vs src/gate.rs:355-366,568,800-831 vs src/lattice.rs:698-703",
+        "fix": "Share one canonical ASCII case-insensitive classification in `src/world.rs` for `.git`/`.rusteron` pruning (`walk_dir_entries`), `rusteron.toml`/`.gitignore` law discovery (`law_hash`), and `matches_protected_prefix` matching `src/collapse.rs` (`validate_strict_relative_path`/`validate_diff`/`matches_protected_prefix_ci`) so `law_before != law_after` strictly covers every path `validate_diff(..., false, protect)` rejects (or gate `allow_law_files` on a consistent policy) \u2014 currently on Linux `crystallize --amend-law` on `Tests/foo.rs` (with `protect = [\"tests/\"]`), `Rusteron.toml`, or `sub/.GitIgnore` commits a `StateNode` with `law_before == law_after` that `LatticeStore::load`/`verify_node`/`revert_head` immediately reject as `TAMPERED` (poisoning `HEAD` for `log` and future `commit_transition` calls), and on macOS case-insensitive APFS `world::matches_protected_prefix` misses `Tests/*` in `law_hash` while `walk_dir_entries` leaks `.GIT`/`.Rusteron` into `list_tracked_files` causing `compute_diff` to fail; add an end-to-end mixed-case seam test."
+      },
+      {
+        "id": "S2",
+        "category": "CODE-QUALITY",
+        "severity": "MEDIUM",
+        "location": "src/world.rs:48-113 vs src/oracle.rs:959-1080 vs src/cow.rs:15-94,186-213 vs src/lattice.rs:16-79,244-275 vs src/collapse.rs:380-465",
+        "fix": "Extract a single shared `pub(crate)` Unix safety module (in `src/world.rs` or a shared module) owning the `O_NOFOLLOW`/`O_NONBLOCK` flag table, `current_uid()`, `verify_private_dir_meta`, and `read_regular_file_strict` instead of duplicating diverging implementations across `world`, `oracle` (`open_regular_file_no_follow`/`read_regular_file_safe`), `cow`, `lattice`, and `collapse` (where `world::read_regular_file_strict` currently drops `O_NOFOLLOW | O_NONBLOCK` on BSD/Android/powerpc/mips/sparc while `cow`/`lattice` support them and `collapse::dirfd` compile-errors outside Linux 5 arches + macOS)."
+      }
+    ],
+    "verdict": "FAIL"
+  },
+  "coverage_partition_defects": [],
+  "run_status": "UNVERIFIED"
+}

@@ -1,0 +1,20 @@
+{
+  "differential": "claimed-only",
+  "status": "no-tests-collected",
+  "baseline_sha": "8e4d064fe66c8c726ad451dee9bc36c92642e199",
+  "change_sha": "8e4d064fe66c8c726ad451dee9bc36c92642e199",
+  "working_tree_state": {
+    "head_sha": "8e4d064fe66c8c726ad451dee9bc36c92642e199",
+    "tree_snapshot": "57d5abfda756bb87c5909ae081daeffe677b7339",
+    "is_dirty": true,
+    "files_count": null
+  },
+  "tests_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "command": "cargo test && cargo clippy --all-targets -- -D warnings",
+  "test_files": [],
+  "baseline_result": null,
+  "change_result": null,
+  "isolated": false,
+  "evidence_gap": null,
+  "timestamp": "2026-12-06T22:42:12Z"
+}

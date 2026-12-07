@@ -1,0 +1,125 @@
+{
+  "dimensions": {
+    "CORRECTNESS": "no",
+    "CODE-QUALITY": "yes",
+    "SECURITY": "no",
+    "TEST-ADEQUACY": "yes",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes"
+  },
+  "defects": [
+    {
+      "id": "C1",
+      "category": "CORRECTNESS",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:1245",
+      "fix": "In `redact_kv_in_line`, `allow_multiline` (`!in_open_dquote || was_quoted.is_some()`) allows a single-quoted or escaped-quoted key inside a double-quoted JSON string (e.g., `{\"log\": \"bad 'tokens': [unclosed\", \"ok\": true}\\nsafe = \"ok\"\\n` or `{\"log\": \"bad \\\"api_key\\\": [unclosed\", \"ok\": true}\\nsafe = \"ok\"\\n`) to enter `try_redact_structured_kv` with `allow_multiline = true`; `scan_structured_depth` then flips `in_quote` on the closing `\"` of `\"log\"`, swallows `}`, sets `structured_depth = 1`, and wipes all subsequent lines to `[REDACTED]`. Restrict `allow_multiline` when `in_open_dquote` is true to unescaped `Some(b'\"')` keys with no unescaped closing `\"` after `val_start` on the line (`!in_open_dquote || (was_quoted == Some(b'\"') && key_end > 0 && !is_escaped_at(bytes, key_end - 1) && find_closing_quote(bytes, val_start, b'\"').is_none())`), while still allowing `{\"err\": \"{\\\"api_key\\\": \\\"REAL_SECRET\\\"}\"}` to redact via `redact_bounded_or_tail_kv`, and add regression tests for both inputs."
+    },
+    {
+      "id": "C2",
+      "category": "CORRECTNESS",
+      "severity": "HIGH",
+      "location": "src/tension.rs:256",
+      "fix": "When `read_redacted_bounded_tail` splits a >64 KiB line while `self.block_state.structured_depth > 0`, `SecretRedactor::redact_stream_chunk` calls `scan_structured_depth(body.as_bytes(), 0, self.block_state.structured_depth)` (`src/oracle.rs:1605`), which always initializes `in_quote = None` (`src/oracle.rs:814`). On `\"tokens\": [\\n  \"<66000 A's>] in_str\",\\n  \"LEAKED_SECRET\"\\n]`, chunk 2a opens `\"` before byte 65280 and chunk 2b sees `]` with `in_quote = None`, closing `structured_depth` early and leaking `\"LEAKED_SECRET\"`; conversely, on `\"tokens\": [\\n  \"<66000 A's>\"]\\nsafe = \"ok\"\\n`, chunk 2b sees the closing `\"` as opening a quote, ignores `]`, leaves `structured_depth = 1`, and wipes `safe = \"ok\"`. Persist `(structured_in_quote: Option<u8>, structured_escaped: bool)` in `LineBlockState` across `has_more_same_line` splits (clearing them when `!has_more_same_line`), and add streaming tests for both >64 KiB structured-string cases."
+    },
+    {
+      "id": "C3",
+      "category": "CORRECTNESS",
+      "severity": "HIGH",
+      "location": "src/tension.rs:257",
+      "fix": "When `redactor.has_multiline_block()` is true at entry to a 64 KiB buffer, `read_redacted_bounded_tail` unconditionally splits at `valid_end - MARKER_CARRY_RESERVE` (65280) without checking if the multiline block (`in_pem_block`, `triple_quote`, or `structured_depth`) closes earlier in that buffer. On `-----BEGIN PRIVATE KEY-----\\n<65000 A's>-----END PRIVATE KEY----- <248 X's> api_key=MY_SECRET <307 Y's>\\n` (or equivalent `triple_quote` / `structured_depth` closing before byte 65280 with `api_k|ey=MY_SECRET`, `https://u:SEC|RET@h`, or `Bea|rer SECRET` straddling byte 65280), chunk 1 emits `api_k` and exits the multiline block while chunk 2 sees `ey=MY_SECRET` and leaks `MY_SECRET`. When `redactor.has_multiline_block()` is true, probe or advance past the multiline close first and, if the block closes before `valid_end - CARRY_RESERVE`, fall through to `find_safe_chunk_split` / `find_unclosed_url_userinfo_start` / probe carry-reserve instead of hard-splitting at 65280, and add regression tests for secrets straddling byte 65280 after a closing multiline block."
+    },
+    {
+      "id": "Q1",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/tension.rs:196 `fn read_redacted_bounded_tail`",
+      "fix": "Feature Envy and leaky abstraction across `src/tension.rs` and `src/oracle.rs`: `read_redacted_bounded_tail` (173 lines) plus `push_ring_bytes`, `utf8_safe_split_point`, `read_with_fill_buf`, `emit_redacted_prefix`, and `MAX_STREAM_LINE_BYTES`/`CARRY_RESERVE` orchestrate `SecretRedactor` streaming, hardcode `\"[REDACTED]\"` checks/pushes (lines 190, 314, 330) while `oracle.rs` also emits `\"[REDACTED_PRIVATE_KEY]\"`, manually clone-and-probe `SecretRedactor`, and resync `continuation_open_dquote` via `sync_continuation_dquote_for_emitted` \u2014 forcing `src/oracle.rs` to export 8 internal items (`MARKER_CARRY_RESERVE`, `StreamContinuation`, `find_safe_chunk_split`, `find_unclosed_url_userinfo_start`, `safe_common_suffix_carry`, `SecretRedactor::{has_multiline_block, is_open_dquote, sync_continuation_dquote_for_emitted, redact_stream_chunk}`). Move `read_redacted_bounded_tail` and its stream helpers into `src/oracle.rs` alongside `SecretRedactor`, split the giant-line branches into cohesive methods on `SecretRedactor`, and tighten the 8 internal items back to module-private."
+    },
+    {
+      "id": "Q2",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:934 `fn find_kv_value_end`",
+      "fix": "Unreachable dead code: `find_kv_value_end` has a single caller (`redact_bounded_or_tail_kv` at line 1097), which runs only after `redact_kv_in_line` (line 1242) already tried `try_redact_structured_kv` (lines 1037-1043). Because line 929 already returns early when `in_open_dquote` is true, any `[`/`{` value with balanced brackets and `is_structured_trailing_delim` has already been intercepted by `try_redact_structured_kv`; remove lines 934-939 and keep only the `scan_bracket_depth(..., DepthStop::OnZeroDepthDelim)` call."
+    },
+    {
+      "id": "Q3",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/oracle.rs:226 `fn process_pem_in_line`",
+      "fix": "Data clump / boolean-flag signature on single-caller helper: `process_pem_in_line` (only called by `SecretRedactor::redact_line_tail` at line 1524) mutates three `&mut bool` fields of `SecretRedactor` (`in_pem_block`, `pem_started_in_dquote`, `pending_open_dquote`) \u2014 after `redact_line_tail` clears `pending_open_dquote` via `std::mem::take` \u2014 and returns an unlabeled `Option<(String, bool, bool)>`. Make `process_pem_in_line` a method on `SecretRedactor` returning a small named struct (e.g., `PemLineStep`) so the quote-state transition is self-documenting."
+    },
+    {
+      "id": "Q4",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/oracle.rs:761 `fn try_redact_concat_quoted`",
+      "fix": "Duplicated `+` concatenation RHS check at lines 761-770 and 786-793 (both trim `[' ', '\\t']`, `strip_prefix('+')`, trim `[' ', '\\t']`, match `b'\"' | b'\\''`, and compute `line.len() - rhs.len()`). Extract a small helper `find_concat_rhs_start(line: &str, from: usize) -> Option<usize>` and use it both before and inside the loop."
+    },
+    {
+      "id": "Q5",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/collapse.rs:863 `enum EntryStat`",
+      "fix": "`EntryStat` is declared `pub(crate)` despite having no callers outside `src/collapse.rs`, and `EntryStat::Symlink(OsString)` carries an `OsString` target that non-test callers of `stat_leaf` never inspect (forcing `#[cfg_attr(unix, allow(dead_code))]` at line 867 and an extra `fs::read_link` syscall on `#[cfg(not(unix))]` at line 1020). Make `enum EntryStat` private to `src/collapse.rs` and change `EntryStat::Symlink(OsString)` to unit `EntryStat::Symlink` (calling `fs::read_link` only in `ParentHandle::read_leaf` on non-Unix and updating the test at line 3447)."
+    },
+    {
+      "id": "Q6",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/collapse.rs:944 `TreeRoot::open_existing_parent`",
+      "fix": "Duplicated path-component splitting and validation between `dirfd::split_rel_components` (lines 393-414) and the `#[cfg(not(unix))]` arm of `TreeRoot::open_existing_parent` (lines 946-963). Extract a platform-independent `split_rel_components_os(rel: &Path) -> io::Result<(Vec<&OsStr>, &OsStr)>` helper and reuse it in both places."
+    },
+    {
+      "id": "Q7",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/cow.rs:330 `fn resolve_symlink_hops_trusted`",
+      "fix": "Misleading error context and redundant ancestor/overlap checks: `resolve_symlink_hops_trusted` hardcodes `\"temp cache base\"` / `\"temp base path\"` in error messages (lines 333, 357) even when called via `verify_existing_ancestors_safe` on XDG bases or `clone_tree_cow` destinations; `try_temp_cache_dir` (line 589) calls `verify_existing_ancestors_safe(&norm_temp, uid)` again right after lines 565-566 and 583-585 already verified those ancestors; and `create_superposition` (lines 1124-1135) checks `canon_existing_branch` separately even though `resolve_without_creating(&branch_dir)` already canonicalizes existing non-symlink directories."
+    },
+    {
+      "id": "Q8",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/oracle.rs:3408 `fn test_s2_s3_s5_c1_c2_c3_refine_pass_2_redaction_invariants`",
+      "fix": "Convention drift (Mysterious Name): test names `test_s2_s3_s5_c1_c2_c3_refine_pass_2_redaction_invariants` (also `src/collapse.rs:3423` `test_q2_q3_stat_leaf_avoids_reads_and_shares_mixed_case_law_rules`) embed transient review-pass / finding tags instead of describing behavior under test as surrounding tests in `src/oracle.rs` do; rename them to descriptive names (e.g., `test_redact_secrets_unmatched_dquote_concat_and_pem_newline` and `test_stat_leaf_and_mixed_case_law_validation`)."
+    },
+    {
+      "id": "S1",
+      "category": "SECURITY",
+      "severity": "CRITICAL",
+      "location": "src/oracle.rs:1236",
+      "fix": "Extend string-concatenation redaction beyond `enclosing_quote.is_some()` so unquoted-key assignments like `password = \"SECRET_1\" + \"SECRET_2\"` redact all concatenated `+` string operands (including triple-quoted RHS) rather than stopping after `\"SECRET_1\"` in `redact_bounded_or_tail_kv`. Also prevent `is_safe_chunk_split` (`src/oracle.rs:546`) in `read_redacted_bounded_tail` (`src/tension.rs:274`) from splitting at whitespace immediately before or after `+` following a quoted string/key, or carry concatenation state when `is_closing_enclosing_quote` sees `+` so `\"password=\" + ` split across 65536 bytes does not emit `\"REAL_SECRET\"` unredacted in the next chunk."
+    },
+    {
+      "id": "S2",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:1242",
+      "fix": "Fix `redact_kv_in_line` and `find_kv_value_end` (`src/oracle.rs:929`) when `in_open_dquote` is true and `val_start` starts with `{` or `[`: currently `try_redact_structured_kv` disables `allow_multiline` (`!in_open_dquote || was_quoted.is_some()`) and `find_kv_value_end` calls `find_closing_quote(bytes, val_start, b'\"')`, which stops at the first inner `\"` inside `err: unexpected \" api_key={\"a\": \"SECRET_1\",\\n  \"b\": \"SECRET_2\"}` and leaks both secrets. When `val_start` begins `{`/`[` under `in_open_dquote`, scan past inner balanced quoted strings inside the structured value (rather than stopping at the first inner `\"`) and enter `structured_depth` multiline redaction unless the quote immediately closes an outer string literal before inner fields."
+    },
+    {
+      "id": "S3",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:452",
+      "fix": "Persist `in_quote: Option<u8>` (and trailing backslash escape state) alongside `structured_depth` in `LineBlockState` and pass it into `scan_bracket_depth` (`src/oracle.rs:805`, `src/oracle.rs:1605`), and update `is_safe_chunk_split` (`src/oracle.rs:546`) so `read_redacted_bounded_tail` (`src/tension.rs:274`) does not split inside open quotes or brackets at `,` or whitespace. Currently a `}` or `]` inside a multi-line or chunk-split quoted value (e.g. `\"A\"*65518 + \" api_key={\\\"a\\\":\\\"SEC1,}LEAK_SECRET\\\"}\"`) prematurely closes `structured_depth` and emits `LEAK_SECRET` unredacted."
+    },
+    {
+      "id": "S4",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/tension.rs:336",
+      "fix": "In `read_redacted_bounded_tail`'s fallback probe (`src/tension.rs:336-346`), do not emit a newly-redacted quoted empty literal at the very end of the 64 KiB buffer when fewer than 3 trailing bytes follow the opening quote of `val_start`, or require `safe_common_suffix_carry` to reserve the opening `api_key=` + quotes when the match ends at `\"\"` or `''`. Currently `\"A\"*65526 + \"api_key=\\\"\\\"\\\"TOP_SECRET\\n\\\"\\\"\\\"\"` splits after `api_key=\"\"`, prematurely redacts `\"\"` as an empty string, and leaves `\"\"TOP_SECRET` without its key in the next chunk."
+    },
+    {
+      "id": "LD1",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/collapse.rs",
+      "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+    }
+  ],
+  "verdict": "FAIL"
+}

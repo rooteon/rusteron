@@ -1,0 +1,10 @@
+{
+  "name": "rusteron",
+  "version": "0.3.2",
+  "description": "Equilibrium Field Kernel & zero-noise Stop-hook gravity gate for Antigravity workspaces.",
+  "author": {
+    "name": "RooteOn",
+    "url": "https://github.com/rooteon"
+  },
+  "repository": "https://github.com/rooteon/rusteron"
+}

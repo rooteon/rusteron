@@ -1,0 +1,10 @@
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "DECOMPOSED", "ts": "2026-12-06T13:21:32Z", "nodes": 5}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "BUDGETED", "ts": "2026-12-06T13:21:32Z"}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "SCHEDULE", "ts": "2026-12-06T14:17:32Z", "wave": 1}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "SCHEDULE", "ts": "2026-12-06T15:07:53Z", "wave": 2}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "SCHEDULE", "ts": "2026-12-06T16:12:15Z", "wave": 3}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "SCHEDULE", "ts": "2026-12-06T17:00:12Z", "wave": 4}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "SCHEDULE", "ts": "2026-12-06T17:52:33Z", "wave": 5}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "INTEGRATE", "ts": "2026-12-06T18:03:52Z"}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "AGGREGATE", "ts": "2026-12-06T18:03:52Z", "verdict": "FAIL"}
+{"run_id": "r-20261206T131553Z-582502e16889", "stage": "OUTPUT", "ts": "2026-12-06T18:03:52Z", "verdict": "UNVERIFIED"}

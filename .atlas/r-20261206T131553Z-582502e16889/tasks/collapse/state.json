@@ -1,0 +1,63 @@
+{
+  "run_id": "r-20261206T131553Z-582502e16889/tasks/collapse",
+  "created_ts": "2026-12-06T16:13:41Z",
+  "updated_ts": "2026-12-06T17:00:12Z",
+  "current_state": "OUTPUT",
+  "intent": "Node collapse of rusteron v1.0 (Proof-Carrying Reality Lattice). Implement Section 2.2 of docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md (commit c13b1e58504440f649fbbb7cdda33613dede81d9) plus Round-7 refinement #4 STRICTLY inside src/collapse.rs using Reverse-Time TDD (Proof-First: add failing unit proof tests first, then minimal subtractive \u03b4S=0 Rust implementation): 1) FileChange (directly Serialize/Deserialize using an internal tagged serde codec #[serde(rename_all = \"snake_case\")] enum EncodedBytes { Utf8(String), Hex(String) } -> {\"utf8\":\"...\"} / {\"hex\":\"...\"}, unambiguous for any UTF-8 string including \"hex:\", zero new crates): Added { path: PathBuf, bytes: Vec<u8>, mode: Option<u32> }, Modified { path: PathBuf, old_bytes: Vec<u8>, new_bytes: Vec<u8>, old_mode: Option<u32>, new_mode: Option<u32> }, Deleted { path: PathBuf, bytes: Vec<u8>, mode: Option<u32> }. Update WorkspaceDiff to derive Serialize, Deserialize (alongside Debug, Clone, PartialEq, Eq). 2) compute_diff(base, candidate, filter_files): mask all captured regular-file Unix modes with & 0o777; reject added, modified, AND deleted symlinks (and fail closed on FIFOs/sockets/devices); emit Modified whenever old_bytes != new_bytes || old_mode != new_mode; for (in_base=true, in_cand=false): first check symlink_metadata(&base.join(&rel)) and bail if symlink/non-file; call ensure_no_symlink_in_path(candidate, &rel)?; inspect symlink_metadata(&candidate.join(&rel)): emit Deleted on Err(e) if matches!(e.kind(), NotFound | NotADirectory) OR Ok(m) if m.is_dir() (supporting bidirectional file <-> dir swaps!); bail on symlink/special file/other IO error; skip ONLY on Ok(m) if m.is_file() (kept file newly gitignored via --amend-law). 3) WorkspaceDiff::invert(&self) -> WorkspaceDiff: exact involution (Added <-> Deleted preserving mode; Modified swaps (old_bytes, new_bytes) and (old_mode, new_mode); preserves changed_lines). 4) pub fn validate_diff(diff: &WorkspaceDiff, allow_law_files: bool, protect: &[PathBuf]) -> Result<()> (100% stateless \u2014 zero root: &Path; share same path rules with validate_patch_path): require non-empty relative valid-UTF-8 paths with no empty /-split segments, '.', '..', '\\', or NUL and every Path::components() item strictly Component::Normal; reject duplicate paths; always reject .git and .rusteron (any leading component); reject any mode with m > 0o777 (blocking setuid/setgid/sticky); unless allow_law_files, reject rusteron.toml, any .gitignore (at root or any nested dir), and any path matching crate::world::matches_protected_prefix(rel, protect). 5) render_unified_diff(&WorkspaceDiff) -> String: emit Unix mode headers (old mode / new mode / new file mode / deleted file mode) whenever mode is present or changed, and omit 'Binary files differ' when old_bytes == new_bytes (so mode-only transitions such as chmod +x rusteron.toml render clearly at human gates). 6) Transactional apply_diff_atomic & apply_diff_atomic_checked: keep existing 4-arg pub fn apply_diff_atomic(target, diff, expected_base_hash, current_hash_fn) (delegating with allow_law_files=false, protect=&[]) and add pub fn apply_diff_atomic_checked(target, diff, expected_base_hash, allow_law_files, protect, current_hash_fn) (keep any fault-injection helper strictly private inside #[cfg(test)] mod tests, never exported). Call validate_diff and ensure_no_symlink_in_path on Added, Modified, AND Deleted; execute Deleted deepest-first (pruning newly emptied parent dirs up to target) BEFORE Added/Modified (eliminating EISDIR on bidirectional file <-> dir swaps); write temp files via OpenOptions::new().write(true).create_new(true) with Unix OpenOptionsExt::mode(0o600) and pid+AtomicU64 nonce; apply mode & 0o777 via set_permissions before rename on Added and Modified. All-or-Nothing Rollback (Round-7 refinement #4): before mutating each destination, verify symlink_metadata(&dest) is absent or m.is_file() (failing closed on existing FIFOs/sockets/devices/symlinks) and record pre-mutation descriptors (Existed { bytes, perms } vs Absent, plus created_dirs) in memory; on any mid-batch I/O error, reverse Added/created_dirs and restore strictly from recorded Existed/Absent descriptors (calling fs::create_dir_all(parent) before restoring pruned Deleted parents, writing temp file + set_permissions + rename, and attaching any rollback error to the returned Err). Also keep pub ensure_no_symlink_in_path callable by downstream crate modules (e.g. gate.rs revert_head). Zero new Cargo crates; all 46 existing tests + new unit proofs + cargo clippy --all-targets -- -D warnings must pass.",
+  "success_criteria": [
+    "All-or-Nothing Rollback & Bidirectional Swaps: mid-batch OS write failure in apply_diff_atomic_checked restores exact pre-existing bytes/Unix mode (and re-creates pruned dirs for rolled-back deletes) from Existed/Absent descriptors; file <-> dir swaps (both file->dir/sub and dir/sub->file) diff, apply, and revert cleanly.",
+    "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+  ],
+  "stages": {
+    "INIT": {
+      "status": "done",
+      "ts": "2026-12-06T16:13:41Z"
+    },
+    "INTENT_CAPTURED": {
+      "status": "done",
+      "ts": "2026-12-06T16:13:41Z"
+    },
+    "TRIAGED": {
+      "status": "done",
+      "ts": "2026-12-06T16:13:41Z"
+    },
+    "GROUNDED": {
+      "status": "done",
+      "ts": "2026-12-06T16:16:13Z"
+    },
+    "CODED": {
+      "status": "done",
+      "ts": "2026-12-06T16:55:37Z"
+    },
+    "VERIFIED": {
+      "status": "done",
+      "ts": "2026-12-06T17:00:11Z"
+    },
+    "REFINE": {
+      "status": "done",
+      "ts": "2026-12-06T16:44:58Z"
+    },
+    "OUTPUT": {
+      "status": "done",
+      "ts": "2026-12-06T17:00:12Z"
+    }
+  },
+  "refine_passes": 2,
+  "draft_ref": "",
+  "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+  "scope_paths": [
+    "src/collapse.rs"
+  ],
+  "baseline_sha": "f2d0b0ff10988be383d30cbd1d852b4f0aba044a",
+  "invocation_form": "interactive",
+  "parent_run_id": "r-20261206T131553Z-582502e16889",
+  "owner_session_id": "ag-a0cf85ea-a93e-462e-9242-98434335280f",
+  "external_fact_question": "",
+  "archetype": "feature",
+  "verified_identity": {
+    "refine_pass": 2,
+    "diff_sha256": "a21b7d0ac2eed99db10ef722e1712eeccb530e053a3cdeaafe53da7a61b54670",
+    "checkpoint": null
+  },
+  "final_status": "UNVERIFIED"
+}

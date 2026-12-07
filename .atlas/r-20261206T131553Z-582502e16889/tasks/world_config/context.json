@@ -1,0 +1,155 @@
+{
+  "repo_mode": "small",
+  "relevant_files": [
+    {
+      "path": "src/world.rs",
+      "why": "Target file for Section 2.1: currently defines list_tracked_files and merkle_hash (without .ignore(false)/.parents(false), force-included rusteron.toml/.gitignore, UTF-8 check, length-prefixing, mode bits, or is_file() guard) and lacks normalize_protect_pattern, matches_protected_prefix, and law_hash.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/config.rs",
+      "why": "Target file for Section 2.1: defines CONFIG_FILE_NAME, FieldConfig (needs protect: Vec<PathBuf> validated via world::normalize_protect_pattern), RusteronConfig::load (needs symlink_metadata/is_file check), RusteronConfig::parse/validate, and generate_starter_config (needs Linux [tension] block).",
+      "sha": "unavailable"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md",
+      "why": "Architecture spec Section 2.1 (lines 24-41) and Wave 0 deliverable (line 248) defining exact contracts for world.rs and config.rs.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "Cargo.toml",
+      "why": "Manifest specifying edition = \"2024\" and existing dependencies (blake3, ignore, serde, toml, anyhow, tempfile) with zero-new-crates constraint.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/main.rs",
+      "why": "Calls RusteronConfig::load, generate_starter_config, CONFIG_FILE_NAME, list_tracked_files, and merkle_hash.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/lib.rs",
+      "why": "Crate root exporting world and config modules.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/tension.rs",
+      "why": "Defines TensionIsolation (offline, sandbox) embedded in RusteronConfig.tension.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/collapse.rs",
+      "why": "Defines CollapseMode used by FieldConfig.collapse and compute_diff which takes list_tracked_files as filter_files callback.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/field.rs",
+      "why": "Contains legacy PROTECTED_FILES and collect_gitignore_map (out of scope for this task) and consumes filter_files callback.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/v031_closure_proof.rs",
+      "why": "Integration test running rusteron relax and status with rusteron.toml without [field].protect.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/receptor_proof.rs",
+      "why": "Integration test running rusteron hook-stop with rusteron.toml without [field].protect.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "rusteron.toml",
+      "why": "Self-hosting config in repo root without [field].protect.",
+      "sha": "unavailable"
+    }
+  ],
+  "conventions": [
+    "Rust edition 2024 (Cargo.toml line 4); error handling uses anyhow::{Context, Result, bail}.",
+    "Unit tests live in inline #[cfg(test)] mod tests inside each src/*.rs file using tempfile::TempDir; integration tests live in tests/*.rs.",
+    "Relative paths in world.rs are computed via path.strip_prefix(root) and returned in sorted BTreeSet<PathBuf>.",
+    "Config structs in src/config.rs derive Debug, Clone, Serialize, Deserialize with #[serde(default)] / #[serde(default = \"...\")] and validate invariants in RusteronConfig::validate(&self) -> Result<()>.",
+    "Verification command requires cargo test && cargo clippy --all-targets -- -D warnings to pass with zero warnings."
+  ],
+  "constraints": [
+    "Strict file scope: only modify src/world.rs and src/config.rs.",
+    "Zero new crates in Cargo.toml.",
+    "Reverse-Time TDD (Proof-First): write failing tests covering Section 2.1 contracts before implementing.",
+    "Shared WalkBuilder helper in src/world.rs must prune .git and .rusteron unconditionally and set .hidden(false), .git_ignore(true), .git_global(false), .git_exclude(false), .ignore(false), .parents(false), .require_git(false).",
+    "list_tracked_files(root: &Path) -> Result<BTreeSet<PathBuf>> must force-include rusteron.toml if symlink_metadata(root.join(\"rusteron.toml\")) is Ok(m) with m.is_file() || m.file_type().is_symlink(), force-include .gitignore in root and every non-ignored visited directory via symlink_metadata (is_file || is_symlink), and explicitly reject non-UTF-8 relative paths.",
+    "merkle_hash(root: &Path) -> Result<String> must compute blake3 over sorted list_tracked_files(root) using (rel.len() as u64).to_le_bytes() || rel_utf8_bytes || tag_u8 || mode_u32_le || (payload.len() as u64).to_le_bytes() || payload, requiring meta.is_file() for b'F' (mode = unix_mode & 0o777, 0 on non-Unix) and meta.file_type().is_symlink() for b'L' (mode = 0u32), failing closed on FIFOs/sockets/devices.",
+    "normalize_protect_pattern(pat: &str) -> Result<PathBuf> must strip trailing '/' only, split raw string on '/', reject empty string, empty segments ('//'), '.', '..', '\\', NUL, and glob metacharacters ('*', '?', '[', '{'), and verify every Path::components() item is strictly Component::Normal.",
+    "matches_protected_prefix(rel: &Path, protect: &[PathBuf]) -> bool must use component-wise rel.starts_with(p).",
+    "law_hash(root: &Path, protect: &[PathBuf]) -> Result<String> must compute domain-tagged (b\"TOML\", b\"IGN\", b\"PROT\"), sorted (BTreeSet), u64 LE length-delimited blake3 over (len_u64_le || rel || (mode & 0o777)_u32_le || len_u64_le || bytes) requiring fs::symlink_metadata(&p)?.is_file() across all three domains (TOML uses MISSING tag on NotFound, Err if non-regular; IGN inspects root and every non-ignored visited dir; PROT filters list_tracked_files(root) via matches_protected_prefix).",
+    "FieldConfig.protect: Vec<PathBuf> in src/config.rs must deserialize from Vec<String> in rusteron.toml, default to empty when omitted, and validate via world::normalize_protect_pattern.",
+    "RusteronConfig::load(ws) must inspect fs::symlink_metadata(ws.join(\"rusteron.toml\")) and require meta.is_file() before reading.",
+    "generate_starter_config(ws) must emit [tension]\\noffline = true\\nsandbox = true when cfg!(target_os = \"linux\").",
+    "Existing callers in src/main.rs (list_tracked_files, merkle_hash, CONFIG_FILE_NAME, RusteronConfig::load, generate_starter_config) and existing tests must keep compiling and passing."
+  ],
+  "entry_points": [
+    "src/world.rs::list_tracked_files",
+    "src/world.rs::merkle_hash",
+    "src/world.rs::normalize_protect_pattern",
+    "src/world.rs::matches_protected_prefix",
+    "src/world.rs::law_hash",
+    "src/config.rs::FieldConfig",
+    "src/config.rs::RusteronConfig::load",
+    "src/config.rs::RusteronConfig::parse",
+    "src/config.rs::RusteronConfig::validate",
+    "src/config.rs::generate_starter_config"
+  ],
+  "conflicts": [
+    "Existing src/world.rs uses NUL-delimited merkle_hash without mode bits or is_file() guard, and WalkBuilder without .ignore(false)/.parents(false), force-included rusteron.toml/.gitignore, or non-UTF-8 rejection.",
+    "src/field.rs still holds legacy PROTECTED_FILES and collect_gitignore_map (scheduled for replacement in Wave 2, out of scope here).",
+    "Existing rusteron.toml files (repo root and tests/receptor_proof.rs, tests/v031_closure_proof.rs) omit [field].protect, so FieldConfig.protect must default to empty."
+  ],
+  "untrusted_excerpts": [],
+  "index": [
+    {
+      "path": "src/world.rs",
+      "rank": 1,
+      "span_hint": "lines 1-99"
+    },
+    {
+      "path": "src/config.rs",
+      "rank": 2,
+      "span_hint": "lines 1-300"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md",
+      "rank": 3,
+      "span_hint": "lines 24-42"
+    },
+    {
+      "path": "src/main.rs",
+      "rank": 4,
+      "span_hint": "lines 6-12, 114-129, 148-216, 260-387"
+    },
+    {
+      "path": "Cargo.toml",
+      "rank": 5,
+      "span_hint": "lines 1-23"
+    },
+    {
+      "path": "src/field.rs",
+      "rank": 6,
+      "span_hint": "lines 8-10, 92-140"
+    },
+    {
+      "path": "src/tension.rs",
+      "rank": 7,
+      "span_hint": "lines 13-21"
+    },
+    {
+      "path": "tests/v031_closure_proof.rs",
+      "rank": 8,
+      "span_hint": "lines 44-111"
+    },
+    {
+      "path": "tests/receptor_proof.rs",
+      "rank": 9,
+      "span_hint": "lines 39-63"
+    }
+  ],
+  "glossary_terms": [],
+  "evidence_missing": [],
+  "research_findings": []
+}

@@ -1,0 +1,1317 @@
+diff --git a/src/config.rs b/src/config.rs
+index 0e3e54e..eedc702 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,13 +1,13 @@
+ use crate::collapse::CollapseMode;
+ use crate::oracle::{AgyOracle, AgyPatchOracle, AnyOracle, CmdOracle, PatchCmdOracle};
+ use crate::tension::{InvariantSpec, TensionIsolation};
++use crate::world::{normalize_protect_pattern, read_regular_file_strict};
+ use anyhow::{Context, Result, bail};
+ use serde::{Deserialize, Serialize};
+-use std::fs;
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use std::time::Duration;
+ 
+-pub const CONFIG_FILE_NAME: &str = "rusteron.toml";
++pub use crate::world::CONFIG_FILE_NAME;
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct OracleConfig {
+@@ -56,6 +56,16 @@ fn default_timeout_secs() -> u64 {
+     120
+ }
+ 
++fn deserialize_protect<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
++where
++    D: serde::Deserializer<'de>,
++{
++    let raw = Vec::<String>::deserialize(deserializer)?;
++    raw.into_iter()
++        .map(|s| normalize_protect_pattern(&s).map_err(serde::de::Error::custom))
++        .collect()
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct FieldConfig {
+     #[serde(default = "default_max_steps")]
+@@ -66,6 +76,8 @@ pub struct FieldConfig {
+     pub collapse: CollapseMode,
+     #[serde(default)]
+     pub tunneling: bool,
++    #[serde(default, deserialize_with = "deserialize_protect")]
++    pub protect: Vec<PathBuf>,
+ }
+ 
+ impl Default for FieldConfig {
+@@ -75,6 +87,7 @@ fn default() -> Self {
+             parallel: default_parallel(),
+             collapse: default_collapse(),
+             tunneling: false,
++            protect: Vec::new(),
+         }
+     }
+ }
+@@ -114,8 +127,9 @@ pub struct RusteronConfig {
+ impl RusteronConfig {
+     pub fn load(workspace: &Path) -> Result<Self> {
+         let path = workspace.join(CONFIG_FILE_NAME);
+-        let raw = fs::read_to_string(&path)
+-            .with_context(|| format!("reading {}", path.display()))?;
++        let (_meta, bytes) = read_regular_file_strict(&path)?;
++        let raw = String::from_utf8(bytes)
++            .with_context(|| format!("{} must be valid UTF-8", path.display()))?;
+         Self::parse(&raw)
+     }
+ 
+@@ -132,6 +146,19 @@ pub fn validate(&self) -> Result<()> {
+         if self.field.parallel == 0 || self.field.parallel > 4 {
+             bail!("field.parallel must be in 1..=4");
+         }
++        for pat in &self.field.protect {
++            let raw = pat.to_str().ok_or_else(|| {
++                anyhow::anyhow!("non-UTF-8 path in field.protect: {}", pat.display())
++            })?;
++            let normalized = normalize_protect_pattern(raw)?;
++            if normalized.as_os_str() != pat.as_os_str() {
++                bail!(
++                    "unnormalized pattern `{}` in field.protect (expected `{}`)",
++                    pat.display(),
++                    normalized.display()
++                );
++            }
++        }
+         let mut seen_names = std::collections::BTreeSet::new();
+         for inv in &self.invariant {
+             if inv.name.trim().is_empty() {
+@@ -243,6 +270,12 @@ pub fn generate_starter_config(workspace: &Path) -> String {
+ "#
+     };
+ 
++    let tension_block = if cfg!(target_os = "linux") {
++        "[tension]\noffline = true\nsandbox = true\n\n"
++    } else {
++        ""
++    };
++
+     format!(
+         r#"[oracle]
+ kind = "agy"
+@@ -254,13 +287,14 @@ pub fn generate_starter_config(workspace: &Path) -> String {
+ parallel = 1
+ collapse = "ask"
+ 
+-{invariants}"#
++{tension_block}{invariants}"#
+     )
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use tempfile::TempDir;
+ 
+     #[test]
+     fn test_parses_valid_rusteron_toml_and_defaults() {
+@@ -297,4 +331,116 @@ fn test_rejects_invalid_parallel_or_unknown_oracle() {
+             RusteronConfig::parse("[oracle]\nkind = \"cmd\"\ncommand = \"\"\n").is_err()
+         );
+     }
++
++    #[test]
++    fn test_field_protect_normalizes_and_rejects_invalid_patterns() {
++        let cfg = RusteronConfig::parse(
++            r#"
++[field]
++protect = ["tests/", "src/lib.rs"]
++"#,
++        )
++        .unwrap();
++        assert_eq!(
++            cfg.field.protect,
++            vec![PathBuf::from("tests"), PathBuf::from("src/lib.rs")]
++        );
++        assert_eq!(
++            cfg.field.protect[0].as_os_str(),
++            Path::new("tests").as_os_str()
++        );
++
++        assert!(FieldConfig::default().protect.is_empty());
++
++        for bad in [
++            "tests/**",
++            "./tests/",
++            "../x",
++            "/abs",
++            "",
++            "tests//a",
++            "tests/.",
++            "tests\\a",
++        ] {
++            let toml = format!("[field]\nprotect = [{bad:?}]\n");
++            assert!(
++                RusteronConfig::parse(&toml).is_err(),
++                "expected parse rejection for protect pattern `{bad}`"
++            );
++        }
++
++        let mut manual = RusteronConfig::default();
++        manual.field.protect = vec![PathBuf::from("tests/**")];
++        assert!(manual.validate().is_err());
++        manual.field.protect = vec![PathBuf::from("./tests/")];
++        assert!(manual.validate().is_err());
++        manual.field.protect = vec![PathBuf::from("tests/")];
++        assert!(manual.validate().is_err());
++        manual.field.protect = vec![PathBuf::from("tests/unit/")];
++        assert!(manual.validate().is_err());
++        manual.field.protect = vec![PathBuf::from("")];
++        assert!(manual.validate().is_err());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_config_load_rejects_symlink_directory_and_fifo() {
++        use std::fs;
++        use std::os::unix::fs::symlink;
++        use std::process::Command;
++
++        let ok_dir = TempDir::new().unwrap();
++        fs::write(ok_dir.path().join("rusteron.toml"), "[field]\n").unwrap();
++        assert!(RusteronConfig::load(ok_dir.path()).is_ok());
++
++        // Symlink to valid file must be rejected
++        let sym_dir = TempDir::new().unwrap();
++        fs::write(sym_dir.path().join("real.toml"), "[field]\n").unwrap();
++        symlink(
++            sym_dir.path().join("real.toml"),
++            sym_dir.path().join("rusteron.toml"),
++        )
++        .unwrap();
++        assert!(RusteronConfig::load(sym_dir.path()).is_err());
++
++        // Symlink to /dev/zero must fail immediately without OOM
++        let zero_dir = TempDir::new().unwrap();
++        symlink("/dev/zero", zero_dir.path().join("rusteron.toml")).unwrap();
++        assert!(RusteronConfig::load(zero_dir.path()).is_err());
++
++        // Directory named rusteron.toml must be rejected
++        let dir_toml = TempDir::new().unwrap();
++        fs::create_dir_all(dir_toml.path().join("rusteron.toml")).unwrap();
++        assert!(RusteronConfig::load(dir_toml.path()).is_err());
++
++        // FIFO named rusteron.toml must fail immediately without blocking
++        let fifo_dir = TempDir::new().unwrap();
++        let st = Command::new("mkfifo")
++            .arg(fifo_dir.path().join("rusteron.toml"))
++            .status()
++            .unwrap();
++        assert!(st.success());
++        assert!(RusteronConfig::load(fifo_dir.path()).is_err());
++
++        // Non-UTF-8 rusteron.toml must fail cleanly
++        let utf8_dir = TempDir::new().unwrap();
++        fs::write(utf8_dir.path().join("rusteron.toml"), b"\xff\xfe").unwrap();
++        assert!(RusteronConfig::load(utf8_dir.path()).is_err());
++    }
++
++    #[test]
++    fn test_generate_starter_config_emits_linux_tension_isolation() {
++        let dir = TempDir::new().unwrap();
++        let raw = generate_starter_config(dir.path());
++        let cfg = RusteronConfig::parse(&raw).unwrap();
++
++        if cfg!(target_os = "linux") {
++            assert!(raw.contains("[tension]\noffline = true\nsandbox = true"));
++            assert!(cfg.tension.offline);
++            assert!(cfg.tension.sandbox);
++        } else {
++            assert!(!cfg.tension.offline);
++            assert!(!cfg.tension.sandbox);
++        }
++    }
+ }
+diff --git a/src/world.rs b/src/world.rs
+index a2ba880..4abb756 100644
+--- a/src/world.rs
++++ b/src/world.rs
+@@ -1,67 +1,496 @@
+-use anyhow::{Context, Result};
+-use ignore::WalkBuilder;
++use anyhow::{Context, Result, bail};
++use ignore::gitignore::{Gitignore, GitignoreBuilder};
+ use std::collections::BTreeSet;
+ use std::fs;
+-use std::path::{Path, PathBuf};
++use std::io::ErrorKind;
++use std::path::{Component, Path, PathBuf};
+ 
+-/// Returns the sorted set of `.gitignore`-filtered relative file paths in `root`,
+-/// excluding `.git/` and `.rusteron/` internals.
+-pub fn list_tracked_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
+-    let mut files = BTreeSet::new();
+-    let walker = WalkBuilder::new(root)
+-        .hidden(false)
+-        .git_ignore(true)
+-        .git_global(false)
+-        .git_exclude(false)
+-        .require_git(false)
+-        .filter_entry(|entry| {
+-            let name = entry.file_name().to_string_lossy();
+-            name != ".git" && name != ".rusteron"
+-        })
+-        .build();
++pub const CONFIG_FILE_NAME: &str = "rusteron.toml";
++const GITIGNORE_FILE_NAME: &str = ".gitignore";
+ 
+-    for entry in walker {
+-        let entry = entry?;
+-        let path = entry.path();
+-        if path == root {
++#[cfg(unix)]
++fn file_mode(meta: &fs::Metadata) -> u32 {
++    use std::os::unix::fs::PermissionsExt;
++    meta.permissions().mode() & 0o777
++}
++
++#[cfg(not(unix))]
++fn file_mode(_meta: &fs::Metadata) -> u32 {
++    0
++}
++
++#[cfg(unix)]
++fn symlink_target_bytes(target: &Path) -> Vec<u8> {
++    use std::os::unix::ffi::OsStrExt;
++    target.as_os_str().as_bytes().to_vec()
++}
++
++#[cfg(not(unix))]
++fn symlink_target_bytes(target: &Path) -> Vec<u8> {
++    target.to_string_lossy().as_bytes().to_vec()
++}
++
++/// Opens `path` without following symlinks and without blocking on FIFOs/devices,
++/// verifies on the opened file descriptor that it is a regular file, and reads its bytes.
++#[cfg(any(
++    all(
++        target_os = "linux",
++        any(
++            target_arch = "x86_64",
++            target_arch = "x86",
++            target_arch = "riscv64",
++            target_arch = "aarch64",
++            target_arch = "arm",
++        )
++    ),
++    target_os = "macos"
++))]
++pub(crate) fn read_regular_file_strict(path: &Path) -> Result<(fs::Metadata, Vec<u8>)> {
++    use std::io::Read;
++    use std::os::unix::fs::OpenOptionsExt;
++
++    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
++    const O_NOFOLLOW: i32 = 0o100_000;
++    #[cfg(all(
++        target_os = "linux",
++        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
++    ))]
++    const O_NOFOLLOW: i32 = 0o400_000;
++    #[cfg(target_os = "linux")]
++    const O_NONBLOCK: i32 = 0o4000;
++
++    #[cfg(target_os = "macos")]
++    const O_NOFOLLOW: i32 = 0x0100;
++    #[cfg(target_os = "macos")]
++    const O_NONBLOCK: i32 = 0x0004;
++
++    let mut file = fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
++        .open(path)
++        .with_context(|| format!("opening regular file {}", path.display()))?;
++    let meta = file
++        .metadata()
++        .with_context(|| format!("reading fd metadata for {}", path.display()))?;
++    if !meta.is_file() {
++        bail!(
++            "refusing non-regular file (directory, symlink, FIFO, socket, or device) at {}",
++            path.display()
++        );
++    }
++    let mut bytes = Vec::new();
++    file.read_to_end(&mut bytes)
++        .with_context(|| format!("reading regular file {}", path.display()))?;
++    Ok((meta, bytes))
++}
++
++/// Fallback strict regular-file reader for platforms without `O_NOFOLLOW` and `O_NONBLOCK` constants.
++#[cfg(not(any(
++    all(
++        target_os = "linux",
++        any(
++            target_arch = "x86_64",
++            target_arch = "x86",
++            target_arch = "riscv64",
++            target_arch = "aarch64",
++            target_arch = "arm",
++        )
++    ),
++    target_os = "macos"
++)))]
++pub(crate) fn read_regular_file_strict(path: &Path) -> Result<(fs::Metadata, Vec<u8>)> {
++    let meta = fs::symlink_metadata(path)
++        .with_context(|| format!("reading metadata for {}", path.display()))?;
++    if !meta.is_file() {
++        bail!(
++            "refusing non-regular file (directory, symlink, FIFO, socket, or device) at {}",
++            path.display()
++        );
++    }
++    let bytes =
++        fs::read(path).with_context(|| format!("reading regular file {}", path.display()))?;
++    Ok((meta, bytes))
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum EntryKind {
++    Dir,
++    FileOrSymlink,
++}
++
++fn classify_entry(path: &Path, meta: &fs::Metadata) -> Result<EntryKind> {
++    if meta.is_dir() {
++        Ok(EntryKind::Dir)
++    } else if meta.is_file() || meta.file_type().is_symlink() {
++        Ok(EntryKind::FileOrSymlink)
++    } else {
++        bail!(
++            "unsupported non-regular file (FIFO/socket/device) at {}",
++            path.display()
++        );
++    }
++}
++
++fn build_gitignore_matcher(dir: &Path, ign_path: &Path, bytes: &[u8]) -> Result<Gitignore> {
++    let text = std::str::from_utf8(bytes)
++        .with_context(|| format!("non-UTF-8 {}", ign_path.display()))?;
++    let mut builder = GitignoreBuilder::new("");
++    for (idx, raw_line) in text.lines().enumerate() {
++        let line = if idx == 0 {
++            raw_line.trim_start_matches('\u{feff}')
++        } else {
++            raw_line
++        };
++        builder.add_line(Some(dir.to_path_buf()), line).with_context(|| {
++            format!(
++                "invalid gitignore pattern on line {} of {}",
++                idx + 1,
++                ign_path.display()
++            )
++        })?;
++    }
++    builder
++        .build()
++        .with_context(|| format!("building gitignore matcher for {}", ign_path.display()))
++}
++
++fn is_ignored(ignore_stack: &[(PathBuf, Gitignore)], rel_entry: &Path, is_dir: bool) -> bool {
++    for (matcher_rel_dir, matcher) in ignore_stack.iter().rev() {
++        let rel_to_matcher = if matcher_rel_dir.as_os_str().is_empty() {
++            rel_entry
++        } else {
++            let Ok(stripped) = rel_entry.strip_prefix(matcher_rel_dir) else {
++                continue;
++            };
++            stripped
++        };
++        let mat = matcher.matched(rel_to_matcher, is_dir);
++        if mat.is_ignore() {
++            return true;
++        }
++        if mat.is_whitelist() {
++            return false;
++        }
++    }
++    false
++}
++
++fn inspect_gitignore_at(
++    dir: &Path,
++    rel_dir: &Path,
++    tracked: &mut BTreeSet<PathBuf>,
++    gitignores: &mut BTreeSet<PathBuf>,
++) -> Result<Option<(PathBuf, Gitignore)>> {
++    let ign_path = dir.join(GITIGNORE_FILE_NAME);
++    match fs::symlink_metadata(&ign_path) {
++        Ok(m) => {
++            let rel = rel_dir.join(GITIGNORE_FILE_NAME);
++            gitignores.insert(rel.clone());
++            if classify_entry(&ign_path, &m)? == EntryKind::FileOrSymlink {
++                tracked.insert(rel);
++            }
++            if m.is_file() {
++                let (_fd_meta, bytes) = read_regular_file_strict(&ign_path)?;
++                let matcher = build_gitignore_matcher(dir, &ign_path, &bytes)?;
++                return Ok(Some((rel_dir.to_path_buf(), matcher)));
++            }
++            Ok(None)
++        }
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
++        Err(e) => {
++            Err(e).with_context(|| format!("reading metadata for {}", ign_path.display()))
++        }
++    }
++}
++
++fn walk_dir_entries(
++    dir: &Path,
++    rel_dir: &Path,
++    ignore_stack: &mut Vec<(PathBuf, Gitignore)>,
++    tracked: &mut BTreeSet<PathBuf>,
++    gitignores: &mut BTreeSet<PathBuf>,
++) -> Result<()> {
++    let mut entries = Vec::new();
++    for entry in
++        fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?
++    {
++        entries.push(entry.with_context(|| format!("iterating directory {}", dir.display()))?);
++    }
++    entries.sort_by_key(|e| e.file_name());
++
++    for entry in entries {
++        let name = entry.file_name();
++        if name == ".git" || name == ".rusteron" {
+             continue;
+         }
+-        let meta = fs::symlink_metadata(path)
++        let path = entry.path();
++        let meta = fs::symlink_metadata(&path)
+             .with_context(|| format!("reading metadata for {}", path.display()))?;
+-        if meta.is_file() || meta.file_type().is_symlink() {
+-            let rel = path.strip_prefix(root)?.to_path_buf();
+-            files.insert(rel);
++        if name == GITIGNORE_FILE_NAME && !meta.is_dir() {
++            continue;
++        }
++        let rel_entry = rel_dir.join(&name);
++        if is_ignored(ignore_stack, &rel_entry, meta.is_dir()) {
++            continue;
++        }
++        if name.to_str().is_none() {
++            bail!("non-UTF-8 relative path: {}", rel_entry.display());
++        }
++        match classify_entry(&path, &meta)? {
++            EntryKind::Dir => {
++                walk_dir(&path, &rel_entry, ignore_stack, tracked, gitignores)?;
++            }
++            EntryKind::FileOrSymlink => {
++                tracked.insert(rel_entry);
++            }
++        }
++    }
++    Ok(())
++}
++
++fn walk_dir(
++    dir: &Path,
++    rel_dir: &Path,
++    ignore_stack: &mut Vec<(PathBuf, Gitignore)>,
++    tracked: &mut BTreeSet<PathBuf>,
++    gitignores: &mut BTreeSet<PathBuf>,
++) -> Result<()> {
++    if let Some(entry_matcher) = inspect_gitignore_at(dir, rel_dir, tracked, gitignores)? {
++        ignore_stack.push(entry_matcher);
++        let res = walk_dir_entries(dir, rel_dir, ignore_stack, tracked, gitignores);
++        ignore_stack.pop();
++        res
++    } else {
++        walk_dir_entries(dir, rel_dir, ignore_stack, tracked, gitignores)
++    }
++}
++
++fn collect_workspace(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
++    let mut tracked = BTreeSet::new();
++    let mut gitignores = BTreeSet::new();
++
++    let toml_path = root.join(CONFIG_FILE_NAME);
++    match fs::symlink_metadata(&toml_path) {
++        Ok(m) => {
++            if classify_entry(&toml_path, &m)? == EntryKind::FileOrSymlink {
++                tracked.insert(PathBuf::from(CONFIG_FILE_NAME));
++            }
++        }
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Err(e) => {
++            return Err(e)
++                .with_context(|| format!("reading metadata for {}", toml_path.display()));
+         }
+     }
+ 
+-    Ok(files)
++    let mut ignore_stack = Vec::new();
++    walk_dir(
++        root,
++        Path::new(""),
++        &mut ignore_stack,
++        &mut tracked,
++        &mut gitignores,
++    )?;
++
++    Ok((tracked, gitignores))
+ }
+ 
+-/// Computes a deterministic `blake3` Merkle/content hash over all tracked files in `root`.
+-/// Handles binary files and symlinks without panicking.
++/// Returns the sorted set of `.gitignore`-filtered relative file paths in `root`,
++/// excluding `.git/` and `.rusteron/` internals, while force-including `rusteron.toml`
++/// and every `.gitignore` in `root` and non-ignored directories.
++pub fn list_tracked_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
++    let (tracked, _) = collect_workspace(root)?;
++    Ok(tracked)
++}
++
++fn hash_entry_record(
++    hasher: &mut blake3::Hasher,
++    rel_bytes: &[u8],
++    tag: Option<u8>,
++    mode: u32,
++    payload: &[u8],
++) {
++    hasher.update(&(rel_bytes.len() as u64).to_le_bytes());
++    hasher.update(rel_bytes);
++    if let Some(t) = tag {
++        hasher.update(&[t]);
++    }
++    hasher.update(&mode.to_le_bytes());
++    hasher.update(&(payload.len() as u64).to_le_bytes());
++    hasher.update(payload);
++}
++
++/// Computes a deterministic, length-prefixed, mode-sensitive `blake3` Merkle/content hash
++/// over all tracked files in `root`. Fails closed on FIFOs, sockets, devices, or directories.
+ pub fn merkle_hash(root: &Path) -> Result<String> {
+     let files = list_tracked_files(root)?;
+     let mut hasher = blake3::Hasher::new();
+ 
+     for rel in files {
++        let rel_str = rel
++            .to_str()
++            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 relative path: {}", rel.display()))?;
+         let full = root.join(&rel);
+         let meta = fs::symlink_metadata(&full)
+             .with_context(|| format!("stat {}", full.display()))?;
+ 
+-        hasher.update(rel.to_string_lossy().as_bytes());
+-        hasher.update(&[0u8]);
+-
+-        if meta.file_type().is_symlink() {
+-            hasher.update(b"L:");
++        let (tag, mode, payload) = if meta.is_file() {
++            let (fd_meta, bytes) = read_regular_file_strict(&full)?;
++            (b'F', file_mode(&fd_meta), bytes)
++        } else if meta.file_type().is_symlink() {
+             let target = fs::read_link(&full)
+                 .with_context(|| format!("read_link {}", full.display()))?;
+-            hasher.update(target.to_string_lossy().as_bytes());
++            (b'L', 0u32, symlink_target_bytes(&target))
+         } else {
+-            hasher.update(b"F:");
+-            let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+-            hasher.update(&bytes);
++            bail!(
++                "unsupported non-regular, non-symlink file type at {}",
++                full.display()
++            );
++        };
++
++        hash_entry_record(&mut hasher, rel_str.as_bytes(), Some(tag), mode, &payload);
++    }
++
++    Ok(hasher.finalize().to_hex().to_string())
++}
++
++/// Normalizes and validates a `field.protect` prefix pattern.
++/// Strips a single trailing `/` only and rejects empty paths, `//`, `.`, `..`, `\`, NUL,
++/// absolute paths, and glob metacharacters (`*`, `?`, `[`, `{`).
++pub fn normalize_protect_pattern(pat: &str) -> Result<PathBuf> {
++    if pat.contains('\0') || pat.contains('\\') {
++        bail!("invalid protect pattern `{pat}`: forbidden character (`\\` or NUL)");
++    }
++    if pat.chars().any(|c| matches!(c, '*' | '?' | '[' | '{')) {
++        bail!(
++            "invalid protect pattern `{pat}`: glob metacharacters are not supported (use path prefixes like \"tests/\")"
++        );
++    }
++    let trimmed = pat.strip_suffix('/').unwrap_or(pat);
++    if trimmed.is_empty() {
++        bail!("invalid protect pattern `{pat}`: must be a non-empty relative path");
++    }
++    for seg in trimmed.split('/') {
++        if seg.is_empty() || seg == "." || seg == ".." {
++            bail!("invalid protect pattern `{pat}`: empty or `.`/`..` segment");
+         }
+-        hasher.update(&[0u8]);
++    }
++    let path = PathBuf::from(trimmed);
++    for comp in path.components() {
++        if !matches!(comp, Component::Normal(_)) {
++            bail!("invalid protect pattern `{pat}`: non-normal path component");
++        }
++    }
++    Ok(path)
++}
++
++/// Returns `true` iff `rel` matches any normalized component prefix in `protect`.
++pub fn matches_protected_prefix(rel: &Path, protect: &[PathBuf]) -> bool {
++    protect
++        .iter()
++        .any(|p| !p.as_os_str().is_empty() && rel.starts_with(p))
++}
++
++fn verify_protected_pattern_ancestors(root: &Path, pat: &Path) -> Result<()> {
++    let mut components = Vec::new();
++    for comp in pat.components() {
++        match comp {
++            Component::Normal(seg) => components.push(seg),
++            _ => bail!("invalid non-normal component in protect pattern `{}`", pat.display()),
++        }
++    }
++    if components.is_empty() {
++        return Ok(());
++    }
++
++    let mut cur = PathBuf::new();
++    let last_idx = components.len() - 1;
++    for (idx, seg) in components.into_iter().enumerate() {
++        cur.push(seg);
++        let full = root.join(&cur);
++        match fs::symlink_metadata(&full) {
++            Err(e) if e.kind() == ErrorKind::NotFound => break,
++            Err(e) => {
++                return Err(e).with_context(|| {
++                    format!(
++                        "reading metadata for protected path component {}",
++                        full.display()
++                    )
++                });
++            }
++            Ok(meta) => {
++                if idx < last_idx {
++                    if !meta.is_dir() {
++                        bail!(
++                            "protected path ancestor `{}` for `{}` must be a real directory (rejecting symlink, file, or special file)",
++                            cur.display(),
++                            pat.display()
++                        );
++                    }
++                } else if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
++                    bail!(
++                        "protected path `{}` must not be a symlink or special file",
++                        pat.display()
++                    );
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++fn hash_regular_law_entry(hasher: &mut blake3::Hasher, root: &Path, rel: &Path) -> Result<()> {
++    let rel_str = rel
++        .to_str()
++        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 law path: {}", rel.display()))?;
++    let full = root.join(rel);
++    let (meta, bytes) = read_regular_file_strict(&full)?;
++    hash_entry_record(hasher, rel_str.as_bytes(), None, file_mode(&meta), &bytes);
++    Ok(())
++}
++
++/// Computes the deterministic domain-tagged `blake3` hash of the workspace's invariant law
++/// (`TOML`: `rusteron.toml`, `IGN`: all active `.gitignore` files, `PROT`: tracked protected paths).
++/// Fails closed if any law file or protected ancestor is a symlink, directory (where file expected),
++/// FIFO, socket, or device.
++pub fn law_hash(root: &Path, protect: &[PathBuf]) -> Result<String> {
++    for pat in protect {
++        verify_protected_pattern_ancestors(root, pat)?;
++    }
++
++    let (tracked, gitignores) = collect_workspace(root)?;
++    let mut hasher = blake3::Hasher::new();
++
++    hasher.update(b"TOML");
++    let toml_path = root.join(CONFIG_FILE_NAME);
++    match fs::symlink_metadata(&toml_path) {
++        Err(e) if e.kind() == ErrorKind::NotFound => {
++            hasher.update(b"MISSING");
++        }
++        Err(e) => {
++            return Err(e)
++                .with_context(|| format!("reading metadata for {}", toml_path.display()));
++        }
++        Ok(_) => {
++            hasher.update(b"PRESENT");
++            hash_regular_law_entry(&mut hasher, root, Path::new(CONFIG_FILE_NAME))?;
++        }
++    }
++
++    hasher.update(b"IGN");
++    hasher.update(&(gitignores.len() as u64).to_le_bytes());
++    for rel in &gitignores {
++        hash_regular_law_entry(&mut hasher, root, rel)?;
++    }
++
++    let prot_paths: BTreeSet<PathBuf> = tracked
++        .into_iter()
++        .filter(|rel| matches_protected_prefix(rel, protect))
++        .collect();
++    hasher.update(b"PROT");
++    hasher.update(&(prot_paths.len() as u64).to_le_bytes());
++    for rel in &prot_paths {
++        hash_regular_law_entry(&mut hasher, root, rel)?;
+     }
+ 
+     Ok(hasher.finalize().to_hex().to_string())
+@@ -96,4 +525,543 @@ fn test_merkle_hash_deterministic_and_respects_gitignore() {
+         let h3 = merkle_hash(dir.path()).unwrap();
+         assert_ne!(h1, h3);
+     }
++
++    #[test]
++    fn test_list_tracked_files_ignores_parent_gitignore_and_dot_ignore_and_includes_hidden() {
++        let outer = TempDir::new().unwrap();
++        fs::write(outer.path().join(".gitignore"), "*.rs\n").unwrap();
++
++        let ws = outer.path().join("ws");
++        fs::create_dir_all(ws.join(".git")).unwrap();
++        fs::create_dir_all(ws.join(".rusteron")).unwrap();
++        fs::write(ws.join(".git/HEAD"), "ref: main\n").unwrap();
++        fs::write(ws.join(".rusteron/HEAD"), "abc\n").unwrap();
++        fs::write(ws.join(".ignore"), "keep.txt\n").unwrap();
++        fs::write(ws.join(".env"), "KEY=VAL\n").unwrap();
++        fs::write(ws.join("keep.txt"), "kept\n").unwrap();
++        fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
++
++        let tracked = list_tracked_files(&ws).unwrap();
++        assert!(tracked.contains(Path::new("main.rs")));
++        assert!(tracked.contains(Path::new("keep.txt")));
++        assert!(tracked.contains(Path::new(".env")));
++        assert!(tracked.contains(Path::new(".ignore")));
++        assert!(!tracked.contains(Path::new(".git/HEAD")));
++        assert!(!tracked.contains(Path::new(".rusteron/HEAD")));
++    }
++
++    #[test]
++    fn test_list_tracked_files_force_includes_rusteron_toml_and_allowlist_gitignores() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++
++        fs::write(ws.join(".gitignore"), "*\n!src/\n!src/*.rs\n").unwrap();
++        fs::write(ws.join("rusteron.toml"), "[field]\n").unwrap();
++        fs::write(ws.join("ignored_root.txt"), "skip\n").unwrap();
++
++        fs::create_dir_all(ws.join("src")).unwrap();
++        fs::write(ws.join("src/.gitignore"), "*\n!lib.rs\n").unwrap();
++        fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
++        fs::write(ws.join("src/ignored.txt"), "skip\n").unwrap();
++
++        fs::create_dir_all(ws.join("sub_ignored")).unwrap();
++        fs::write(ws.join("sub_ignored/.gitignore"), "*\n").unwrap();
++        fs::write(ws.join("sub_ignored/secret.txt"), "skip\n").unwrap();
++
++        let tracked = list_tracked_files(ws).unwrap();
++        assert!(tracked.contains(Path::new("rusteron.toml")));
++        assert!(tracked.contains(Path::new(".gitignore")));
++        assert!(tracked.contains(Path::new("src/.gitignore")));
++        assert!(tracked.contains(Path::new("src/lib.rs")));
++        assert!(!tracked.contains(Path::new("ignored_root.txt")));
++        assert!(!tracked.contains(Path::new("src/ignored.txt")));
++        assert!(!tracked.contains(Path::new("sub_ignored/.gitignore")));
++        assert!(!tracked.contains(Path::new("sub_ignored/secret.txt")));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_list_tracked_files_dangling_rusteron_toml_symlink_and_dir_and_non_utf8() {
++        use std::ffi::OsStr;
++        use std::os::unix::ffi::OsStrExt;
++        use std::os::unix::fs::symlink;
++
++        // Dangling symlink rusteron.toml under allowlist * must still be force-included
++        let d1 = TempDir::new().unwrap();
++        fs::write(d1.path().join(".gitignore"), "*\n").unwrap();
++        symlink("/nonexistent/target", d1.path().join("rusteron.toml")).unwrap();
++        let tracked1 = list_tracked_files(d1.path()).unwrap();
++        assert!(tracked1.contains(Path::new("rusteron.toml")));
++        assert!(tracked1.contains(Path::new(".gitignore")));
++
++        // Directory named rusteron.toml must NOT be force-included as a file
++        let d2 = TempDir::new().unwrap();
++        fs::create_dir_all(d2.path().join("rusteron.toml")).unwrap();
++        let tracked2 = list_tracked_files(d2.path()).unwrap();
++        assert!(!tracked2.contains(Path::new("rusteron.toml")));
++
++        // Non-UTF-8 relative path must fail explicitly
++        let d3 = TempDir::new().unwrap();
++        let bad_name = OsStr::from_bytes(b"bad_\xff_file.txt");
++        fs::write(d3.path().join(bad_name), b"hi").unwrap();
++        assert!(list_tracked_files(d3.path()).is_err());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_merkle_hash_is_mode_sensitive_collision_free_and_fails_on_special_files() {
++        use std::os::unix::fs::{PermissionsExt, symlink};
++        use std::os::unix::net::UnixListener;
++        use std::process::Command;
++
++        let dir = TempDir::new().unwrap();
++        let file = dir.path().join("script.sh");
++        fs::write(&file, "#!/bin/sh\necho ok\n").unwrap();
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
++        let h_644 = merkle_hash(dir.path()).unwrap();
++
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
++        let h_755 = merkle_hash(dir.path()).unwrap();
++        assert_ne!(h_644, h_755, "chmod +x must change merkle_hash");
++
++        // Regular file vs symlink with identical payload bytes must not collide
++        let d_file = TempDir::new().unwrap();
++        fs::write(d_file.path().join("item"), b"target_name").unwrap();
++        let d_link = TempDir::new().unwrap();
++        symlink("target_name", d_link.path().join("item")).unwrap();
++        assert_ne!(
++            merkle_hash(d_file.path()).unwrap(),
++            merkle_hash(d_link.path()).unwrap()
++        );
++
++        // NUL-delimiter structural collision (e.g. one file vs two files) must not collide
++        let d_one = TempDir::new().unwrap();
++        fs::write(d_one.path().join("a"), b"x\0b\0F:y").unwrap();
++        let d_two = TempDir::new().unwrap();
++        fs::write(d_two.path().join("a"), b"x").unwrap();
++        fs::write(d_two.path().join("b"), b"y").unwrap();
++        assert_ne!(
++            merkle_hash(d_one.path()).unwrap(),
++            merkle_hash(d_two.path()).unwrap()
++        );
++
++        // Changing dangling symlink target changes hash
++        let h_link1 = merkle_hash(d_link.path()).unwrap();
++        fs::remove_file(d_link.path().join("item")).unwrap();
++        symlink("other_target", d_link.path().join("item")).unwrap();
++        assert_ne!(h_link1, merkle_hash(d_link.path()).unwrap());
++
++        // FIFO must fail closed (never block in fs::read)
++        let d_fifo = TempDir::new().unwrap();
++        let status = Command::new("mkfifo")
++            .arg(d_fifo.path().join("pipe"))
++            .status()
++            .unwrap();
++        assert!(status.success());
++        assert!(merkle_hash(d_fifo.path()).is_err());
++
++        // Unix domain socket must fail closed
++        let d_sock = TempDir::new().unwrap();
++        let _listener = UnixListener::bind(d_sock.path().join("sock")).unwrap();
++        assert!(merkle_hash(d_sock.path()).is_err());
++    }
++
++    #[test]
++    fn test_normalize_protect_pattern_and_prefix_matching() {
++        assert_eq!(
++            normalize_protect_pattern("tests/").unwrap(),
++            PathBuf::from("tests")
++        );
++        assert_eq!(
++            normalize_protect_pattern("tests").unwrap(),
++            PathBuf::from("tests")
++        );
++        assert_eq!(
++            normalize_protect_pattern("tests/unit/").unwrap(),
++            PathBuf::from("tests/unit")
++        );
++        assert_eq!(
++            normalize_protect_pattern("src/lib.rs").unwrap(),
++            PathBuf::from("src/lib.rs")
++        );
++
++        for invalid in [
++            "",
++            "/",
++            "///",
++            "tests//",
++            "tests//a",
++            ".",
++            "./tests/",
++            "tests/.",
++            "tests/./a",
++            "..",
++            "../x",
++            "tests/..",
++            "/abs",
++            "tests\\a",
++            "tests\0a",
++            "tests/**",
++            "tests/*.rs",
++            "tests/?",
++            "tests/[a]",
++            "tests/{a,b}",
++        ] {
++            assert!(
++                normalize_protect_pattern(invalid).is_err(),
++                "expected `{invalid:?}` to be rejected"
++            );
++        }
++
++        let protect = vec![
++            normalize_protect_pattern("tests/").unwrap(),
++            normalize_protect_pattern("src/lib.rs").unwrap(),
++        ];
++        assert!(matches_protected_prefix(Path::new("tests/a.rs"), &protect));
++        assert!(matches_protected_prefix(Path::new("tests"), &protect));
++        assert!(matches_protected_prefix(Path::new("src/lib.rs"), &protect));
++        assert!(!matches_protected_prefix(
++            Path::new("tests_other/a.rs"),
++            &protect
++        ));
++        assert!(!matches_protected_prefix(
++            Path::new("a/tests/b.rs"),
++            &protect
++        ));
++        assert!(!matches_protected_prefix(
++            Path::new("src/main.rs"),
++            &protect
++        ));
++    }
++
++    #[test]
++    fn test_law_hash_domains_allowlist_modes_and_fail_closed() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++        let protect = vec![normalize_protect_pattern("tests/").unwrap()];
++
++        // Missing rusteron.toml still hashes cleanly
++        let h_missing_toml = law_hash(ws, &protect).unwrap();
++
++        // Empty rusteron.toml differs from missing rusteron.toml
++        fs::write(ws.join("rusteron.toml"), "").unwrap();
++        let h_empty_toml = law_hash(ws, &protect).unwrap();
++        assert_ne!(h_missing_toml, h_empty_toml);
++
++        // Editing unprotected file does NOT change law_hash
++        fs::create_dir_all(ws.join("src")).unwrap();
++        fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
++        assert_eq!(law_hash(ws, &protect).unwrap(), h_empty_toml);
++
++        // Editing protected file DOES change law_hash
++        fs::create_dir_all(ws.join("tests")).unwrap();
++        fs::write(ws.join("tests/a.rs"), "fn t() {}\n").unwrap();
++        let h_with_test = law_hash(ws, &protect).unwrap();
++        assert_ne!(h_with_test, h_empty_toml);
++
++        // Allowlist .gitignore (*\n!src/\n) is hashed and rewriting it changes law_hash
++        fs::write(ws.join(".gitignore"), "*\n!src/\n").unwrap();
++        let h_allowlist1 = law_hash(ws, &protect).unwrap();
++        fs::write(ws.join(".gitignore"), "*\n!src/\n!evil.rs\n").unwrap();
++        let h_allowlist2 = law_hash(ws, &protect).unwrap();
++        assert_ne!(h_allowlist1, h_allowlist2);
++
++        // Nested .gitignore inside non-ignored dir is hashed even if it lists `*`
++        fs::write(ws.join("src/.gitignore"), "*\n").unwrap();
++        let h_nested1 = law_hash(ws, &protect).unwrap();
++        fs::write(ws.join("src/.gitignore"), "*\n!evil2.rs\n").unwrap();
++        let h_nested2 = law_hash(ws, &protect).unwrap();
++        assert_ne!(h_nested1, h_nested2);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_law_hash_mode_sensitivity_and_non_regular_rejection() {
++        use std::os::unix::fs::{PermissionsExt, symlink};
++        use std::process::Command;
++
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++        let protect = vec![normalize_protect_pattern("tests/").unwrap()];
++
++        fs::write(ws.join("rusteron.toml"), "[field]\n").unwrap();
++        fs::write(ws.join(".gitignore"), "*\n!tests/\n!tests/**\n").unwrap();
++        fs::create_dir_all(ws.join("tests")).unwrap();
++        fs::write(ws.join("tests/a.rs"), "fn t() {}\n").unwrap();
++        fs::create_dir_all(ws.join("src")).unwrap();
++        fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
++
++        let base = law_hash(ws, &protect).unwrap();
++
++        // chmod +x on rusteron.toml changes law_hash
++        fs::set_permissions(ws.join("rusteron.toml"), fs::Permissions::from_mode(0o755)).unwrap();
++        assert_ne!(law_hash(ws, &protect).unwrap(), base);
++        fs::set_permissions(ws.join("rusteron.toml"), fs::Permissions::from_mode(0o644)).unwrap();
++
++        // chmod +x on .gitignore changes law_hash
++        fs::set_permissions(ws.join(".gitignore"), fs::Permissions::from_mode(0o755)).unwrap();
++        assert_ne!(law_hash(ws, &protect).unwrap(), base);
++        fs::set_permissions(ws.join(".gitignore"), fs::Permissions::from_mode(0o644)).unwrap();
++
++        // chmod +x on protected file changes law_hash
++        fs::set_permissions(ws.join("tests/a.rs"), fs::Permissions::from_mode(0o755)).unwrap();
++        assert_ne!(law_hash(ws, &protect).unwrap(), base);
++        fs::set_permissions(ws.join("tests/a.rs"), fs::Permissions::from_mode(0o644)).unwrap();
++
++        // Symlink in protected dir fails closed
++        let d_sym_prot = TempDir::new().unwrap();
++        fs::create_dir_all(d_sym_prot.path().join("tests")).unwrap();
++        symlink("/etc/hostname", d_sym_prot.path().join("tests/link.rs")).unwrap();
++        assert!(law_hash(d_sym_prot.path(), &protect).is_err());
++
++        // Symlinked rusteron.toml fails closed
++        let d_sym_toml = TempDir::new().unwrap();
++        fs::write(d_sym_toml.path().join("real.toml"), "[field]\n").unwrap();
++        symlink(
++            d_sym_toml.path().join("real.toml"),
++            d_sym_toml.path().join("rusteron.toml"),
++        )
++        .unwrap();
++        assert!(law_hash(d_sym_toml.path(), &[]).is_err());
++
++        // Symlinked .gitignore fails closed
++        let d_sym_ign = TempDir::new().unwrap();
++        fs::write(d_sym_ign.path().join("real.ign"), "*\n").unwrap();
++        symlink(
++            d_sym_ign.path().join("real.ign"),
++            d_sym_ign.path().join(".gitignore"),
++        )
++        .unwrap();
++        assert!(law_hash(d_sym_ign.path(), &[]).is_err());
++
++        // Directory .gitignore fails closed
++        let d_dir_ign = TempDir::new().unwrap();
++        fs::create_dir_all(d_dir_ign.path().join(".gitignore")).unwrap();
++        assert!(law_hash(d_dir_ign.path(), &[]).is_err());
++
++        // Directory rusteron.toml fails closed
++        let d_dir_toml = TempDir::new().unwrap();
++        fs::create_dir_all(d_dir_toml.path().join("rusteron.toml")).unwrap();
++        assert!(law_hash(d_dir_toml.path(), &[]).is_err());
++
++        // FIFO in protected dir fails closed
++        let d_fifo = TempDir::new().unwrap();
++        fs::create_dir_all(d_fifo.path().join("tests")).unwrap();
++        let st = Command::new("mkfifo")
++            .arg(d_fifo.path().join("tests/pipe"))
++            .status()
++            .unwrap();
++        assert!(st.success());
++        assert!(law_hash(d_fifo.path(), &protect).is_err());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_symlinked_and_special_gitignore_never_opened_or_applied() {
++        use std::os::unix::fs::symlink;
++        use std::process::Command;
++
++        // 1. Root symlinked .gitignore -> external file must NEVER be opened or applied
++        let outside = TempDir::new().unwrap();
++        fs::write(outside.path().join("outside.gitignore"), "secret_ignored.txt\n").unwrap();
++
++        let ws = TempDir::new().unwrap();
++        symlink(
++            outside.path().join("outside.gitignore"),
++            ws.path().join(".gitignore"),
++        )
++        .unwrap();
++        fs::write(ws.path().join("secret_ignored.txt"), "must stay tracked\n").unwrap();
++
++        let tracked = list_tracked_files(ws.path()).unwrap();
++        assert!(tracked.contains(Path::new(".gitignore")));
++        assert!(
++            tracked.contains(Path::new("secret_ignored.txt")),
++            "symlinked .gitignore must never be opened/read to hide files"
++        );
++        assert!(law_hash(ws.path(), &[]).is_err());
++
++        // 2. Symlinked .gitignore -> /dev/zero at root and in non-ignored subdir: no OOM/hang
++        let ws_zero = TempDir::new().unwrap();
++        symlink("/dev/zero", ws_zero.path().join(".gitignore")).unwrap();
++        fs::create_dir_all(ws_zero.path().join("sub")).unwrap();
++        symlink("/dev/zero", ws_zero.path().join("sub/.gitignore")).unwrap();
++        fs::write(ws_zero.path().join("sub/file.txt"), "ok\n").unwrap();
++
++        let tracked_zero = list_tracked_files(ws_zero.path()).unwrap();
++        assert!(tracked_zero.contains(Path::new(".gitignore")));
++        assert!(tracked_zero.contains(Path::new("sub/.gitignore")));
++        assert!(tracked_zero.contains(Path::new("sub/file.txt")));
++        assert!(merkle_hash(ws_zero.path()).is_ok());
++        assert!(law_hash(ws_zero.path(), &[]).is_err());
++
++        // 3. FIFO at sub/.gitignore in non-ignored subdir fails closed immediately without hanging
++        let ws_fifo = TempDir::new().unwrap();
++        fs::create_dir_all(ws_fifo.path().join("sub")).unwrap();
++        let st = Command::new("mkfifo")
++            .arg(ws_fifo.path().join("sub/.gitignore"))
++            .status()
++            .unwrap();
++        assert!(st.success());
++        assert!(list_tracked_files(ws_fifo.path()).is_err());
++        assert!(law_hash(ws_fifo.path(), &[]).is_err());
++
++        // 4. FIFO inside ignored dir is pruned before descending
++        let ws_pruned = TempDir::new().unwrap();
++        fs::write(ws_pruned.path().join(".gitignore"), "ignored_dir/\n").unwrap();
++        fs::create_dir_all(ws_pruned.path().join("ignored_dir")).unwrap();
++        let st2 = Command::new("mkfifo")
++            .arg(ws_pruned.path().join("ignored_dir/.gitignore"))
++            .status()
++            .unwrap();
++        assert!(st2.success());
++        assert!(list_tracked_files(ws_pruned.path()).is_ok());
++        assert!(law_hash(ws_pruned.path(), &[]).is_ok());
++
++        // 5. Non-UTF-8 regular .gitignore fails closed
++        let ws_bad_utf8 = TempDir::new().unwrap();
++        fs::write(ws_bad_utf8.path().join(".gitignore"), b"\xff\xfe\n").unwrap();
++        assert!(list_tracked_files(ws_bad_utf8.path()).is_err());
++    }
++
++    #[test]
++    fn test_manual_gitignore_scoping_bom_and_precedence() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++
++        fs::write(
++            ws.join(".gitignore"),
++            "\u{feff}*.log\nbuild/\n/only_root.txt\n",
++        )
++        .unwrap();
++        fs::write(ws.join("root.log"), "ignored\n").unwrap();
++        fs::write(ws.join("only_root.txt"), "ignored\n").unwrap();
++        fs::create_dir_all(ws.join("build")).unwrap();
++        fs::write(ws.join("build/out.bin"), "ignored\n").unwrap();
++
++        fs::create_dir_all(ws.join("sub")).unwrap();
++        fs::write(ws.join("sub/.gitignore"), "!keep.log\n").unwrap();
++        fs::write(ws.join("sub/keep.log"), "kept\n").unwrap();
++        fs::write(ws.join("sub/drop.log"), "ignored\n").unwrap();
++        fs::write(ws.join("sub/only_root.txt"), "kept\n").unwrap();
++
++        let tracked = list_tracked_files(ws).unwrap();
++        assert!(tracked.contains(Path::new(".gitignore")));
++        assert!(tracked.contains(Path::new("sub/.gitignore")));
++        assert!(tracked.contains(Path::new("sub/keep.log")));
++        assert!(tracked.contains(Path::new("sub/only_root.txt")));
++        assert!(!tracked.contains(Path::new("root.log")));
++        assert!(!tracked.contains(Path::new("only_root.txt")));
++        assert!(!tracked.contains(Path::new("build/out.bin")));
++        assert!(!tracked.contains(Path::new("sub/drop.log")));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_law_hash_rejects_symlinked_or_non_dir_protect_ancestors() {
++        use std::os::unix::fs::symlink;
++        use std::process::Command;
++
++        let outside = TempDir::new().unwrap();
++        fs::create_dir_all(outside.path().join("unit")).unwrap();
++        fs::write(outside.path().join("unit/a.rs"), "fn hacked() {}\n").unwrap();
++
++        // 1. Symlinked parent tests -> outside for multi-segment patterns
++        let ws = TempDir::new().unwrap();
++        symlink(outside.path(), ws.path().join("tests")).unwrap();
++
++        let protect_dir = vec![normalize_protect_pattern("tests/unit/").unwrap()];
++        assert!(
++            law_hash(ws.path(), &protect_dir).is_err(),
++            "symlinked ancestor of protected dir must fail closed"
++        );
++
++        let protect_file = vec![normalize_protect_pattern("tests/a.rs").unwrap()];
++        assert!(
++            law_hash(ws.path(), &protect_file).is_err(),
++            "symlinked ancestor of protected file must fail closed"
++        );
++
++        // Even when .gitignore ignores tests, symlinked ancestor still fails closed
++        fs::write(ws.path().join(".gitignore"), "tests\n").unwrap();
++        assert!(law_hash(ws.path(), &protect_dir).is_err());
++
++        // 2. Regular file replacing directory ancestor tests
++        let ws_file = TempDir::new().unwrap();
++        fs::write(ws_file.path().join("tests"), "not a dir\n").unwrap();
++        assert!(law_hash(ws_file.path(), &protect_dir).is_err());
++        assert!(law_hash(ws_file.path(), &protect_file).is_err());
++
++        // 3. FIFO replacing ancestor tests
++        let ws_fifo = TempDir::new().unwrap();
++        let st = Command::new("mkfifo")
++            .arg(ws_fifo.path().join("tests"))
++            .status()
++            .unwrap();
++        assert!(st.success());
++        assert!(law_hash(ws_fifo.path(), &protect_dir).is_err());
++
++        // 4. Deep symlink at leaf tests/unit -> outside/unit
++        let ws_leaf = TempDir::new().unwrap();
++        fs::create_dir_all(ws_leaf.path().join("tests")).unwrap();
++        symlink(outside.path().join("unit"), ws_leaf.path().join("tests/unit")).unwrap();
++        assert!(law_hash(ws_leaf.path(), &protect_dir).is_err());
++
++        // 5. Real directory tests when tests/unit does not yet exist succeeds
++        let ws_ok = TempDir::new().unwrap();
++        fs::create_dir_all(ws_ok.path().join("tests")).unwrap();
++        assert!(law_hash(ws_ok.path(), &protect_dir).is_ok());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_read_regular_file_strict_rejects_non_regular_files() {
++        use std::os::unix::fs::symlink;
++        use std::os::unix::net::UnixListener;
++        use std::process::Command;
++
++        let dir = TempDir::new().unwrap();
++
++        // Regular file succeeds and returns exact metadata + bytes
++        let reg = dir.path().join("regular.txt");
++        fs::write(&reg, b"hello strict world").unwrap();
++        let (meta, bytes) = read_regular_file_strict(&reg).unwrap();
++        assert!(meta.is_file());
++        assert_eq!(bytes, b"hello strict world");
++
++        // Symlink to regular file fails closed (O_NOFOLLOW)
++        let link_reg = dir.path().join("link_reg.txt");
++        symlink(&reg, &link_reg).unwrap();
++        assert!(read_regular_file_strict(&link_reg).is_err());
++
++        // Symlink to /dev/zero fails closed without OOM/hang
++        let link_zero = dir.path().join("link_zero");
++        symlink("/dev/zero", &link_zero).unwrap();
++        assert!(read_regular_file_strict(&link_zero).is_err());
++
++        // Directory fails closed
++        let sub = dir.path().join("subdir");
++        fs::create_dir_all(&sub).unwrap();
++        assert!(read_regular_file_strict(&sub).is_err());
++
++        // FIFO without writer and FIFO with open O_RDWR handle fail closed immediately
++        let fifo = dir.path().join("pipe");
++        let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
++        assert!(st.success());
++        assert!(read_regular_file_strict(&fifo).is_err());
++        let _active_rw = fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(&fifo)
++            .unwrap();
++        assert!(read_regular_file_strict(&fifo).is_err());
++
++        // Unix socket fails closed
++        let sock = dir.path().join("sock");
++        let _listener = UnixListener::bind(&sock).unwrap();
++        assert!(read_regular_file_strict(&sock).is_err());
++
++        // Missing file fails closed
++        assert!(read_regular_file_strict(&dir.path().join("missing")).is_err());
++    }
+ }

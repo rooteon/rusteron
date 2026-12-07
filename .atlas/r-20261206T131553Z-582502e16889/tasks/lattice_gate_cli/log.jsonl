@@ -1,0 +1,10 @@
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "INIT", "ts": "2026-12-06T17:00:40Z"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "INTENT_CAPTURED", "ts": "2026-12-06T17:00:40Z"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "TRIAGED", "ts": "2026-12-06T17:00:40Z", "archetype": "feature"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "GROUNDED", "ts": "2026-12-06T17:05:23Z", "agent": "context-scout"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "CODED", "ts": "2026-12-06T17:23:04Z", "agent": "elite-coder", "status": "COMPLETE"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "VERIFIED", "ts": "2026-12-06T17:31:38Z", "verdict": "UNVERIFIED", "refine_pass": 0, "diff_sha256": "c8a82c86be1feb196b7d454e59db2043cb595ffa0e3fd5b755d71b9201681d8b"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "REFINE", "ts": "2026-12-06T17:31:39Z"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "CODED", "ts": "2026-12-06T17:42:25Z", "agent": "elite-coder", "status": "COMPLETE"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "VERIFIED", "ts": "2026-12-06T17:51:58Z", "verdict": "OK", "refine_pass": 1, "diff_sha256": "3aa3e34ad7ec9edd4241583698cb8dffead1998ba144b1ad7292c5a166022bf3"}
+{"run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli", "stage": "OUTPUT", "ts": "2026-12-06T17:52:33Z", "verdict": "OK"}

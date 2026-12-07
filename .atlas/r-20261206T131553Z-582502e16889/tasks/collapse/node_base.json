@@ -1,0 +1,13 @@
+{
+  "baseline_sha": "c13b1e58504440f649fbbb7cdda33613dede81d9",
+  "deps": [
+    {
+      "diff_sha256": "9d3809bafe7f1c9b4a2584008478c7530b39e8400b98637366650e111d21216c",
+      "id": "world_config"
+    }
+  ],
+  "failed": null,
+  "node_base_sha": "f2d0b0ff10988be383d30cbd1d852b4f0aba044a",
+  "ok": true,
+  "schema": "node-base/1"
+}

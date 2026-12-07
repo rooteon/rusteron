@@ -1,0 +1,48 @@
+{
+  "dimensions": {
+    "CORRECTNESS": "yes",
+    "CODE-QUALITY": "no",
+    "SECURITY": "yes",
+    "TEST-ADEQUACY": "yes",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes"
+  },
+  "defects": [
+    {
+      "id": "Q1",
+      "category": "CODE-QUALITY",
+      "severity": "HIGH",
+      "location": "src/collapse.rs:1052",
+      "fix": "All high-level orchestration is duplicated between #[cfg(unix)] and #[cfg(not(unix))]: apply_patch_to_dir (lines 1053-1167), diff_{added,deleted,modified}_entry[_at] (1182-1443), prune_empty_parents[_at/_strictly_within] (1644-1689 vs 1944-1981), rollback_{dir_created,absent_file,existed_file,operations}[_at] (1692-1790 vs 1984-2077), apply_{delete,write}_phase[_at]/prepare_write_target[_at]/apply_diff_phases[_at] (1830-1941 vs 2080-2191), and apply_diff_atomic_inner (2211-2251). The untested non-unix shadow copy has already drifted in three places: prune_empty_parents_at handles DirectoryNotEmpty | AlreadyExists | NotFound (line 1678) while prune_empty_parents_strictly_within only handles DirectoryNotEmpty (line 1963); rollback_dir_created_at inspects via inspect_entry_at (line 1701) while rollback_dir_created calls ensure_no_symlink_in_path first (line 1985); apply_write_phase_at adds .with_context(\"writing ...\") (line 1921) while apply_write_phase omits it (line 2171). Follow src/world.rs (lines 11-113): isolate #[cfg(unix)] vs #[cfg(not(unix))] inside a thin private TreeRoot backend exposing only leaf operations (open_root, ensure_no_symlink, inspect/stat/read, create_parents, write_atomic, unlink_file, rmdir) and implement patching, diffing, phase execution, parent pruning, and rollback once over it."
+    },
+    {
+      "id": "Q2",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/collapse.rs:695",
+      "fix": "dirfd::inspect_entry_at conflates entry classification/metadata inspection with unconditionally reading the entire file via file.read_to_end(&mut bytes) (line 736). Six of its ten call sites discard the read Vec<u8> (apply_patch_to_dir at lines 1062 and 1091, diff_deleted_entry_at at line 1236, rollback_dir_created_at at line 1701, rollback_absent_file_at at line 1727, rollback_existed_file_at at line 1752). Split inspect_entry_at into stat_entry_at (returns EntryKind/Metadata without reading bytes) and read_entry_at (or parameterize read_bytes: bool) so callers checking entry kind or permissions do not allocate and read whole files."
+    },
+    {
+      "id": "Q3",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/collapse.rs:259",
+      "fix": "matches_protected_prefix_ci (lines 259-278) uses convoluted iterator plumbing (once(first).chain(p_iter).zip(rel.components().map(Some).chain(repeat(None)))). Simplify to match src/world.rs:388 (matches_protected_prefix): return false if p.as_os_str().is_empty(), then take let mut r_iter = rel.components(); and check p.components().all(|pc| match (pc, r_iter.next()) { ... })."
+    },
+    {
+      "id": "Q4",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/collapse.rs:240",
+      "fix": "In validate_strict_relative_path, comp_count (line 225) and `if comp_count == 0` (lines 240-242) are unreachable dead code because line 211 rejects empty strings, line 220 rejects empty/`.`/`..` segments, and line 237 rejects any non-Normal component. Remove comp_count and the dead guard."
+    },
+    {
+      "id": "LD1",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/collapse.rs",
+      "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+    }
+  ],
+  "verdict": "FAIL"
+}

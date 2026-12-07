@@ -1,0 +1,36 @@
+{
+  "axis": "spec",
+  "dimensions": {
+    "CORRECTNESS": "yes",
+    "CODE-QUALITY": "yes",
+    "SECURITY": "yes",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes",
+    "TEST-ADEQUACY": "yes"
+  },
+  "defects": [
+    {
+      "id": "C1",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/field.rs:236 (W+delta clean_branch/eval_clone and empty-diff paths)",
+      "fix": "Add unit tests in src/field.rs verifying (1) an oracle dropping a filtered-out spoof artifact alongside a tracked edit cannot spoof T' because evaluation runs on clean_branch = W + delta, (2) eval_clone isolates clean_branch from TensionEvaluator side effects across multi-step relaxation, and (3) a no-op oracle with T_0 > 0 and tunneling=true is rejected at line 232."
+    },
+    {
+      "id": "C2",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/gate.rs:851 (Round-7 #3 corrupt HEAD config and Deleted-path symlink revert paths)",
+      "fix": "Add tests in src/gate.rs verifying verify_node returns ExitCode(1) when HEAD matches world_after with a corrupt/symlinked rusteron.toml (lines 851-857) or broken chain continuity/missing parent, returns Err (exit 2) for an unreachable pre-epoch node, and revert_head returns ExitCode(1) when ensure_no_symlink_in_path fails on a FileChange::Deleted path (lines 620-625)."
+    },
+    {
+      "id": "C3",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/session.rs:394 (Round-7 #5 single-absence gc grace-period branches)",
+      "fix": "Extend test_gc_respects_locks_and_lockless_grace_period in src/session.rs to cover gc_sessions_in_roots(0) when session.lock exists/is unlocked but manifest.json is missing (line 404) and gc_runs_in_roots(0) when a fresh <label> dir lacks <label>.lock (line 429)."
+    }
+  ],
+  "verdict": "OK",
+  "pass": 1
+}

@@ -1,0 +1,13 @@
+{"kind": "stage_transition", "ts": "2026-12-06T20:51:19Z", "payload": {"stage": "INIT"}}
+{"kind": "stage_transition", "ts": "2026-12-06T20:51:19Z", "payload": {"stage": "INTENT_CAPTURED"}}
+{"kind": "stage_transition", "ts": "2026-12-06T20:51:28Z", "payload": {"stage": "TRIAGED", "archetype": "bugfix"}}
+{"kind": "stage_transition", "ts": "2026-12-06T20:54:36Z", "payload": {"stage": "GROUNDED", "agent": "context-scout"}}
+{"kind": "stage_transition", "ts": "2026-12-06T21:18:36Z", "payload": {"stage": "CODED", "agent": "elite-coder", "status": "COMPLETE"}}
+{"kind": "stage_transition", "ts": "2026-12-06T21:40:23Z", "payload": {"stage": "VERIFIED", "verdict": "UNVERIFIED"}}
+{"kind": "stage_transition", "ts": "2026-12-06T21:40:23Z", "payload": {"stage": "REFINE"}}
+{"kind": "stage_transition", "ts": "2026-12-06T21:59:49Z", "payload": {"stage": "CODED", "agent": "elite-coder", "status": "COMPLETE"}}
+{"kind": "stage_transition", "ts": "2026-12-06T22:23:32Z", "payload": {"stage": "VERIFIED", "verdict": "UNVERIFIED"}}
+{"kind": "stage_transition", "ts": "2026-12-06T22:23:32Z", "payload": {"stage": "REFINE"}}
+{"kind": "stage_transition", "ts": "2026-12-06T22:40:27Z", "payload": {"stage": "CODED", "agent": "elite-coder", "status": "COMPLETE"}}
+{"kind": "stage_transition", "ts": "2026-12-06T23:01:59Z", "payload": {"stage": "VERIFIED", "verdict": "UNVERIFIED"}}
+{"kind": "stage_transition", "ts": "2026-12-06T23:01:59Z", "payload": {"stage": "OUTPUT", "verdict": "UNVERIFIED"}}

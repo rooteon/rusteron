@@ -1,0 +1,76 @@
+{
+  "run_id": "r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli",
+  "created_ts": "2026-12-06T17:00:40Z",
+  "updated_ts": "2026-12-06T17:52:33Z",
+  "current_state": "OUTPUT",
+  "intent": "Node lattice_gate_cli (FINAL node 5/5) of rusteron v1.0 (Proof-Carrying Reality Lattice). Implement Sections 2.5 (src/lattice.rs), 2.6 (src/session.rs), 2.7 (src/field.rs), 2.8 (src/gate.rs), 4 (CLI, output schemas & exit-code contract in src/main.rs), 5 (Acceptance Proofs in tests/v10_lattice_proof.rs), and export the new modules in src/lib.rs STRICTLY according to docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md (commit c13b1e58504440f649fbbb7cdda33613dede81d9) PLUS Round-7 refinements #1, #3, #5 using Reverse-Time TDD (Proof-First: write comprehensive failing acceptance proofs in tests/v10_lattice_proof.rs first, then minimal subtractive \u03b4S=0 Rust implementation): 1) src/lib.rs: export `pub mod lattice;`, `pub mod session;`, `pub mod gate;` alongside existing modules. 2) src/lattice.rs: LatticeError (InvalidId, NotFound, Tampered, Io + Display + std::error::Error), StateNode (schema_version=1, id, parent, world_before, world_after, law_before, law_after, energy_before, energy_after, failing_before, failing_after, delta: WorkspaceDiff, timestamp_ms), deterministic fixed-width LE canonical_bytes (hashing ALL fields except id including delta.changed_lines and every FileChange variant/path/bytes/modes), seal(), LatticeStore::open (0700 .rusteron & objects/, .rusteron/.gitignore = '*\\n', rejects symlinks, requires is_file), LatticeStore::open_existing (returns Ok(None) without creating .rusteron/), lock_exclusive (symlink/regular check + File::lock), head (validates ^[0-9a-f]{64}$ -> Tampered if corrupt), set_head (atomic 0600 temp+rename / unlink on None), write_object (0600 atomic temp+rename), remove_object, load(id_or_prefix) (InvalidId for invalid hex/<8 chars/ambiguous; NotFound; Tampered for corrupt JSON/schema_version!=1/id mismatch/blake3 mismatch/empty delta/validate_diff failure), log(limit) with cycle-safe HashSet visited guard. 3) src/session.rs: SessionManifest { schema_version: 1, id, workspace, base_hash, created_ms }, CSPRNG 32-hex IDs from /dev/urandom validated ^[0-9a-f]{16,64}$, derived under cow::resolve_cache_dir(ws, \"sessions\")/id, work_dir = session_dir/work, open(ws) (creates 0700 dir, checks/locks session.lock BEFORE clone_tree_cow, computes base_hash from work_dir, atomic 0600 manifest.json), list(ws) (Round-7 #5: skips in-flight sessions where manifest.json is NotFound while session.lock is held), load(ws, id) (requires is_file on manifest.json and verifies session.workspace == canonicalize(ws)), lock_session, remove_locked(session_dir, lock) (removes work/ + manifest.json, unlinks session.lock, drops lock, removes session_dir), discard(ws, id), global gc(max_age_secs) over cow::all_cache_roots(\"sessions\") and cow::all_cache_roots(\"runs\") (skips symlinks, try_lock on session.lock / <label>.lock, Round-7 #5: applies age >= max_age_secs.max(5) grace period whenever manifest.json or session.lock / <label>.lock is absent, prunes empty run_id/short_hash parents). 4) src/field.rs: FieldParams gains #[derive(Default)] + pub protect: Vec<PathBuf> (updating field unit tests); RelaxOutcome::Stalled gains best_failing: Vec<(String, String)> (sorted); run_relaxation evaluates initial_tension inside a disposable CoW branch step-0-initial (zero live-W exec!); has_protected_tampering uses world::law_hash (fail-closed, deleting collect_gitignore_map and PROTECTED_FILES); strict probe := W \u2295 \u0394 evaluation (rejects empty diff_from_ws on ALL modes, drop(branch), spawn {label}-clean, apply_diff_atomic_checked, evaluate T on disposable {label}-eval clone, track sorted best_failing, carry clean_branch forward). 5) src/gate.rs: TransitionProposal, evaluate_in_probe (disposable CoW clone via cow::next_run_id(), zero live-W or .rusteron/ exec), has_shared_regression, commit_transition (never holds LOCK during stdin, enforces all invariants/collapse modes/canonical sorted failing, opens LatticeStore::open, verifies base_hash, sets parent iff head.world_after == base_hash, applies via apply_diff_atomic_checked, seals StateNode, writes object + HEAD with rollback on write error), crystallize_session (Round-7 #1: builds probe_after := ws \u2295 \u0394 right after validating \u0394 and loads cfg_after/law_after strictly from probe_after; pre-exec [y/N] gate on rusteron.toml change rejecting CollapseMode::Never exit 2; unified W \u2295 \u0394 eval with cfg_before.tension.join(&cfg_after.tension); commit_transition + remove_locked), revert_head (defaults Ask, rejects Auto exit 2; open_existing; supports <id_12> prefix via store.load FIRST; post-image/tracked/protect verification BEFORE prompt AND under LOCK; Round-7 #3: maps ensure_no_symlink_in_path failures to exit 1 tamper; rollback on set_head fail), verify_node (open_existing; requires HEAD & merkle_hash(ws)==HEAD.world_after; supports <id_12> prefix; walks backward with single run_id and visited/expected_world_after/compute_diff unitarity checks mapping reconstruction/tamper failures to exit 1; Round-7 #3: loads active_cfg cleanly mapping corrupt HEAD rusteron.toml to exit 1, floors isolation on both before/after checking offline && sandbox BEFORE replay unless --allow-unsafe-replay exit 2, replays with each state's cfg.oracle.timeout_secs.max(1) in disposable clones, sorts failing lists, asserts exact match). 6) src/main.rs: CLI subcommands open [--json], sessions, crystallize <id> [--collapse ask|auto|never] [--amend-law], discard <id>, gc [--max-age-secs 86400], log [--limit 20], revert [id] [--amend-law] [--collapse ask|never], verify [id] [--allow-unsafe-replay] with exact Spec Section 4 output schemas and exit codes (0/1/2); wire status/watch/hook-stop/relax to gate::evaluate_in_probe; wire relax to gate::commit_transition (cloning initial.failing); harden Commands::Init with symlink_metadata + create_new(true). 7) tests/v10_lattice_proof.rs: comprehensive Reverse-Time TDD acceptance proofs covering ALL 6 frozen Acceptance Criteria (Zero Regression & Self-Hosting, All-or-Nothing Rollback & Bidirectional Swaps, Unitarity revert with NO .git/, Ruler Freeze protect & allowlist .gitignore & CLI --amend-law combinations, Unified W \u2295 \u0394 & Replay Verification multi-node chains + <id_12> + unsorted invariants + tampering, Security Proofs). Zero new Cargo crates; all 46+ existing tests + all new v10_lattice_proof tests + cargo clippy --all-targets -- -D warnings must pass.",
+  "success_criteria": [
+    "Zero Regression & Self-Hosting: all 46 existing tests pass unchanged (with src/cow.rs:169 updated to resolve_cache_dir_with_base), cargo clippy --all-targets -- -D warnings is clean, Cargo.toml adds zero new crates, and rusteron status passes on /home/null/Documents/rusteron without mutating live W or .rusteron/.",
+    "All-or-Nothing Rollback & Bidirectional Swaps: mid-batch OS write failure in apply_diff_atomic_checked restores exact pre-existing bytes/Unix mode (and re-creates pruned dirs for rolled-back deletes) from Existed/Absent descriptors; file <-> dir swaps (both file->dir/sub and dir/sub->file) diff, apply, and revert cleanly.",
+    "Unitarity (revert): in a workspace with NO .git/, open -> edit (binary + chmod +x) -> crystallize -> revert restores exact merkle_hash(W) and Unix permissions; revert rejects forged diffs touching gitignored files, protected paths, or mismatched post-images with exit 1.",
+    "Ruler Freeze (protect & allowlist .gitignore): editing protected paths (protect = [\"tests/\"]), chmod +x rusteron.toml, or rewriting an allowlist .gitignore (*\\n!evil.rs) fails both relax and crystallize even at T'=0; protect = [\"tests/**\"] and [\"./tests/\"] fail config validation (exit 2); --amend-law --collapse auto and --amend-law --collapse never (when rusteron.toml changed) fail exit 2.",
+    "Unified W \u2295 \u0394 & Replay Verification: editing a gitignored file in $W_PRIME cannot spoof T'=0; pure shell edit -> crystallize -> log -> verify passes (including multi-node N1->N2 chains, <id_12> prefixes, and >=2 unsorted failing invariants); tampering objects/<id>.json, smuggling gitignored files into delta, or forging a receipt violating protect fails verify with exit 1.",
+    "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+  ],
+  "stages": {
+    "INIT": {
+      "status": "done",
+      "ts": "2026-12-06T17:00:40Z"
+    },
+    "INTENT_CAPTURED": {
+      "status": "done",
+      "ts": "2026-12-06T17:00:40Z"
+    },
+    "TRIAGED": {
+      "status": "done",
+      "ts": "2026-12-06T17:00:40Z"
+    },
+    "GROUNDED": {
+      "status": "done",
+      "ts": "2026-12-06T17:05:23Z"
+    },
+    "CODED": {
+      "status": "done",
+      "ts": "2026-12-06T17:42:25Z"
+    },
+    "VERIFIED": {
+      "status": "done",
+      "ts": "2026-12-06T17:51:58Z"
+    },
+    "REFINE": {
+      "status": "done",
+      "ts": "2026-12-06T17:31:39Z"
+    },
+    "OUTPUT": {
+      "status": "done",
+      "ts": "2026-12-06T17:52:33Z"
+    }
+  },
+  "refine_passes": 1,
+  "draft_ref": "",
+  "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+  "scope_paths": [
+    "src/lib.rs",
+    "src/lattice.rs",
+    "src/session.rs",
+    "src/field.rs",
+    "src/gate.rs",
+    "src/main.rs",
+    "tests/v10_lattice_proof.rs"
+  ],
+  "baseline_sha": "8413d9437278cf5b669cf9ac34848f3076ffc949",
+  "invocation_form": "interactive",
+  "parent_run_id": "r-20261206T131553Z-582502e16889",
+  "owner_session_id": "ag-a0cf85ea-a93e-462e-9242-98434335280f",
+  "external_fact_question": "",
+  "archetype": "feature",
+  "verified_identity": {
+    "refine_pass": 1,
+    "diff_sha256": "3aa3e34ad7ec9edd4241583698cb8dffead1998ba144b1ad7292c5a166022bf3",
+    "checkpoint": "9b19de8e4351534d43cda7abf946fc1d26f3c317"
+  },
+  "checkpoints": {
+    "VERIFIED": "9b19de8e4351534d43cda7abf946fc1d26f3c317"
+  },
+  "final_status": "VERIFIED"
+}

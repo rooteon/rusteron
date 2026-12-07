@@ -1,0 +1,67 @@
+{
+  "run_id": "r-20261206T131553Z-582502e16889/tasks/world_config",
+  "created_ts": "2026-12-06T13:22:22Z",
+  "updated_ts": "2026-12-06T14:17:32Z",
+  "current_state": "OUTPUT",
+  "intent": "Node world_config of rusteron v1.0 (Proof-Carrying Reality Lattice). Implement Section 2.1 of docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md (commit c13b1e58504440f649fbbb7cdda33613dede81d9) STRICTLY inside src/world.rs and src/config.rs using Reverse-Time TDD (Proof-First: add failing unit proof tests first, then minimal \u03b4S=0 Rust implementation): 1) src/world.rs: shared WalkBuilder helper pruning .git and .rusteron with .hidden(false), .git_ignore(true), .git_global(false), .git_exclude(false), .ignore(false), .parents(false), .require_git(false); list_tracked_files(root: &Path) -> Result<BTreeSet<PathBuf>> force-including root rusteron.toml and <visited_non_ignored_dir>/.gitignore via symlink_metadata (m.is_file() || m.file_type().is_symlink()), rejecting non-UTF-8; merkle_hash(root) with u64 LE len + UTF-8 rel + tag (b'F' requiring meta.is_file() + (mode&0o777)_u32_le + payload, b'L' symlink + 0u32 + link target), failing closed on FIFOs/sockets/devices; normalize_protect_pattern(pat: &str) -> Result<PathBuf> (strip trailing / only, split on /, reject empty, //, ., .., \\, NUL, *, ?, [, {, require every component Component::Normal); matches_protected_prefix(rel: &Path, protect: &[PathBuf]) -> bool; law_hash(root: &Path, protect: &[PathBuf]) -> Result<String> (domain-tagged b'TOML', b'IGN', b'PROT', sorted BTreeSet, u64 LE len + rel + (mode&0o777)_u32_le + len + bytes, requiring meta.is_file() across all 3 domains, MISSING tag on NotFound rusteron.toml, inspecting root and every visited non-ignored dir for .gitignore directly via symlink_metadata). 2) src/config.rs: FieldConfig.protect: Vec<PathBuf> (deserialized from Vec<String> validated via world::normalize_protect_pattern, default empty); RusteronConfig::load(ws) checks fs::symlink_metadata and requires meta.is_file() before reading; generate_starter_config(ws) emits [tension]\\noffline = true\\nsandbox = true on cfg!(target_os = \"linux\"). Zero new Cargo crates; all existing 46 tests + new unit proofs + cargo clippy --all-targets -- -D warnings must pass.",
+  "success_criteria": [
+    "Ruler Freeze (protect & allowlist .gitignore): editing protected paths (protect = [\"tests/\"]), chmod +x rusteron.toml, or rewriting an allowlist .gitignore (*\\n!evil.rs) fails both relax and crystallize even at T'=0; protect = [\"tests/**\"] and [\"./tests/\"] fail config validation (exit 2); --amend-law --collapse auto and --amend-law --collapse never (when rusteron.toml changed) fail exit 2."
+  ],
+  "stages": {
+    "INIT": {
+      "status": "done",
+      "ts": "2026-12-06T13:22:22Z"
+    },
+    "INTENT_CAPTURED": {
+      "status": "done",
+      "ts": "2026-12-06T13:22:22Z"
+    },
+    "TRIAGED": {
+      "status": "done",
+      "ts": "2026-12-06T13:22:22Z"
+    },
+    "GROUNDED": {
+      "status": "done",
+      "ts": "2026-12-06T13:24:23Z"
+    },
+    "CODED": {
+      "status": "done",
+      "ts": "2026-12-06T14:11:53Z"
+    },
+    "VERIFIED": {
+      "status": "done",
+      "ts": "2026-12-06T14:17:31Z"
+    },
+    "REFINE": {
+      "status": "done",
+      "ts": "2026-12-06T14:08:01Z"
+    },
+    "OUTPUT": {
+      "status": "done",
+      "ts": "2026-12-06T14:17:32Z"
+    }
+  },
+  "refine_passes": 2,
+  "draft_ref": "",
+  "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+  "scope_paths": [
+    "src/world.rs",
+    "src/config.rs"
+  ],
+  "baseline_sha": "c13b1e58504440f649fbbb7cdda33613dede81d9",
+  "invocation_form": "interactive",
+  "parent_run_id": "r-20261206T131553Z-582502e16889",
+  "owner_session_id": "ag-a0cf85ea-a93e-462e-9242-98434335280f",
+  "external_fact_question": "",
+  "archetype": "feature",
+  "verified_identity": {
+    "refine_pass": 2,
+    "diff_sha256": "9d3809bafe7f1c9b4a2584008478c7530b39e8400b98637366650e111d21216c",
+    "checkpoint": "a3194cc59b0ee9a3480f30c33d856c76b5eb7521"
+  },
+  "checkpoints": {
+    "CODED": "55229374163357d3903a1a7a8715af070b9756df",
+    "VERIFIED": "a3194cc59b0ee9a3480f30c33d856c76b5eb7521"
+  },
+  "final_status": "VERIFIED"
+}

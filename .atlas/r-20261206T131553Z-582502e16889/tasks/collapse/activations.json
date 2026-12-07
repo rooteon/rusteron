@@ -1,0 +1,517 @@
+{
+  "claimed": [
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-0",
+        "axis_dispatch_id": "critic-standards-pass-0"
+      },
+      "dispatch_id": "c30fbd4b-08e9-4d12-84ed-e86c001d4583",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-0",
+        "axis_dispatch_id": "critic-spec-pass-0"
+      },
+      "dispatch_id": "eda8e9d8-50f8-489e-8569-ced05bdeb3a1",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    },
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-1",
+        "axis_dispatch_id": "critic-standards-pass-1"
+      },
+      "dispatch_id": "b4c06b7d-c480-4a61-8ee5-5a997c7ebc25",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-1",
+        "axis_dispatch_id": "critic-spec-pass-1"
+      },
+      "dispatch_id": "22c3cafc-c3cb-480a-8e96-686a371403b4",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    },
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-2",
+        "axis_dispatch_id": "critic-standards-pass-2"
+      },
+      "dispatch_id": "b631651e-95c7-4de4-8ba6-d43d16c22809",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-2",
+        "axis_dispatch_id": "critic-spec-pass-2"
+      },
+      "dispatch_id": "be7d8c3b-55c5-432a-9919-b2eb33b99a99",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "CLAIMED"
+    }
+  ],
+  "loaded": [
+    {
+      "details": {
+        "assigned_id": "coder-pass-0",
+        "pass": 0
+      },
+      "dispatch_id": "fdafdcf8-26c8-4752-9da9-12cacb434b06",
+      "files": [
+        {
+          "bytes": 3629,
+          "path": "tdd/SKILL.md",
+          "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0",
+          "status": "OK"
+        },
+        {
+          "bytes": 1481,
+          "path": "tdd/mocking.md",
+          "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef",
+          "status": "OK"
+        },
+        {
+          "bytes": 2214,
+          "path": "tdd/tests.md",
+          "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/tdd",
+      "skill": "tdd",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-0",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-0",
+        "injected": false
+      },
+      "dispatch_id": "eda8e9d8-50f8-489e-8569-ced05bdeb3a1",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-0",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-0",
+        "injected": false
+      },
+      "dispatch_id": "c30fbd4b-08e9-4d12-84ed-e86c001d4583",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "coder-pass-1",
+        "pass": 1
+      },
+      "dispatch_id": "06938473-07a9-4395-8fa4-b17cb2c153ba",
+      "files": [
+        {
+          "bytes": 3629,
+          "path": "tdd/SKILL.md",
+          "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0",
+          "status": "OK"
+        },
+        {
+          "bytes": 1481,
+          "path": "tdd/mocking.md",
+          "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef",
+          "status": "OK"
+        },
+        {
+          "bytes": 2214,
+          "path": "tdd/tests.md",
+          "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/tdd",
+      "skill": "tdd",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-1",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-1",
+        "injected": false
+      },
+      "dispatch_id": "22c3cafc-c3cb-480a-8e96-686a371403b4",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-1",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-1",
+        "injected": false
+      },
+      "dispatch_id": "b4c06b7d-c480-4a61-8ee5-5a997c7ebc25",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "coder-pass-2",
+        "pass": 2
+      },
+      "dispatch_id": "b6e84ce9-d6c7-407a-bf50-2b860fe6cf6c",
+      "files": [
+        {
+          "bytes": 3629,
+          "path": "tdd/SKILL.md",
+          "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0",
+          "status": "OK"
+        },
+        {
+          "bytes": 1481,
+          "path": "tdd/mocking.md",
+          "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef",
+          "status": "OK"
+        },
+        {
+          "bytes": 2214,
+          "path": "tdd/tests.md",
+          "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/tdd",
+      "skill": "tdd",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-2",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-2",
+        "injected": false
+      },
+      "dispatch_id": "be7d8c3b-55c5-432a-9919-b2eb33b99a99",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-2",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-2",
+        "injected": false
+      },
+      "dispatch_id": "b631651e-95c7-4de4-8ba6-d43d16c22809",
+      "files": [
+        {
+          "bytes": 6721,
+          "path": "code-review/SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "status": "OK"
+        }
+      ],
+      "path": "references/upstream-skills/code-review",
+      "skill": "code-review",
+      "status": "LOADED"
+    }
+  ],
+  "observed": [
+    {
+      "details": {
+        "assigned_id": "differential",
+        "baseline_sha": "f2d0b0ff10988be383d30cbd1d852b4f0aba044a",
+        "differential": "claimed-only",
+        "tests_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "dispatch_id": "differential",
+      "reason": "no-tests-collected",
+      "role": "root",
+      "skill": "tdd",
+      "status": "MISSING"
+    },
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-0"
+      },
+      "dispatch_id": "critic-standards-pass-0",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "standards review axis"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-0"
+      },
+      "dispatch_id": "critic-spec-pass-0",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "spec review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "differential",
+        "baseline_sha": "f2d0b0ff10988be383d30cbd1d852b4f0aba044a",
+        "differential": "claimed-only",
+        "tests_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "dispatch_id": "differential",
+      "reason": "no-tests-collected",
+      "role": "root",
+      "skill": "tdd",
+      "status": "MISSING"
+    },
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-1"
+      },
+      "dispatch_id": "critic-standards-pass-1",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "standards review axis"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-1"
+      },
+      "dispatch_id": "critic-spec-pass-1",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "spec review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "differential",
+        "baseline_sha": "f2d0b0ff10988be383d30cbd1d852b4f0aba044a",
+        "differential": "claimed-only",
+        "tests_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "dispatch_id": "differential",
+      "reason": "no-tests-collected",
+      "role": "root",
+      "skill": "tdd",
+      "status": "MISSING"
+    },
+    {
+      "axis": "standards",
+      "details": {
+        "assigned_id": "critic-standards-pass-2"
+      },
+      "dispatch_id": "critic-standards-pass-2",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "standards review axis"
+    },
+    {
+      "axis": "spec",
+      "details": {
+        "assigned_id": "critic-spec-pass-2"
+      },
+      "dispatch_id": "critic-spec-pass-2",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "OBSERVED",
+      "trigger": "spec review axis"
+    }
+  ],
+  "selected": [
+    {
+      "details": {
+        "assigned_id": "coder-pass-0",
+        "pass": 0
+      },
+      "dispatch_id": "fdafdcf8-26c8-4752-9da9-12cacb434b06",
+      "role": "elite-coder",
+      "skill": "tdd",
+      "stage": "CODED",
+      "status": "SELECTED",
+      "trigger": "default on code change"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-0",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-0"
+      },
+      "dispatch_id": "eda8e9d8-50f8-489e-8569-ced05bdeb3a1",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "spec review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-0",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-0"
+      },
+      "dispatch_id": "c30fbd4b-08e9-4d12-84ed-e86c001d4583",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "standards review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "coder-pass-1",
+        "pass": 1
+      },
+      "dispatch_id": "06938473-07a9-4395-8fa4-b17cb2c153ba",
+      "role": "elite-coder",
+      "skill": "tdd",
+      "stage": "REFINE",
+      "status": "SELECTED",
+      "trigger": "default on code change"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-1",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-1"
+      },
+      "dispatch_id": "22c3cafc-c3cb-480a-8e96-686a371403b4",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "spec review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-1",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-1"
+      },
+      "dispatch_id": "b4c06b7d-c480-4a61-8ee5-5a997c7ebc25",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "standards review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "coder-pass-2",
+        "pass": 2
+      },
+      "dispatch_id": "b6e84ce9-d6c7-407a-bf50-2b860fe6cf6c",
+      "role": "elite-coder",
+      "skill": "tdd",
+      "stage": "REFINE",
+      "status": "SELECTED",
+      "trigger": "default on code change"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-spec-pass-2",
+        "axis": "spec",
+        "axis_dispatch_id": "critic-spec-pass-2"
+      },
+      "dispatch_id": "be7d8c3b-55c5-432a-9919-b2eb33b99a99",
+      "role": "correctness-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "spec review axis"
+    },
+    {
+      "details": {
+        "assigned_id": "critic-standards-pass-2",
+        "axis": "standards",
+        "axis_dispatch_id": "critic-standards-pass-2"
+      },
+      "dispatch_id": "b631651e-95c7-4de4-8ba6-d43d16c22809",
+      "role": "code-quality-critic",
+      "skill": "code-review",
+      "stage": "VERIFIED",
+      "status": "SELECTED",
+      "trigger": "standards review axis"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "dimensions": {
+    "CORRECTNESS": "yes",
+    "CODE-QUALITY": "yes",
+    "SECURITY": "yes",
+    "TEST-ADEQUACY": "yes",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes"
+  },
+  "defects": [
+    {
+      "id": "Q1",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/world.rs:35-113 `read_regular_file_strict`",
+      "fix": "The 13-line Linux/macOS `#[cfg]` target guard at lines 35-47 is duplicated verbatim in negated form at lines 88-100 across two `pub(crate) fn read_regular_file_strict` definitions, along with identical non-regular-file rejection error strings (lines 76-79 and 105-108). Unify into one `read_regular_file_strict` using a single `#[cfg(unix)]` helper with `if cfg!(...)` to select `Option<i32>` open flags so the target list and error handling exist once."
+    },
+    {
+      "id": "Q2",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/world.rs:456 `law_hash`",
+      "fix": "`law_hash` (lines 456-497) and `matches_protected_prefix` (lines 388-392, whose only non-test caller is `law_hash` at line 488) have zero production callers anywhere in `src/` (`src/main.rs` only imports `list_tracked_files` and `merkle_hash`, and `src/field.rs` still checks `PROTECTED_FILES` in `has_protected_tampering`). Wire `law_hash` into `src/field.rs` or narrow/remove unused `pub` items until consumed so unintegrated verification logic does not drift."
+    },
+    {
+      "id": "Q3",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/config.rs:59-80,149-161 `FieldConfig::protect`",
+      "fix": "`FieldConfig::protect` is never read in production (`src/main.rs:302-308` constructs `FieldParams` without it and `src/field.rs` lacks a `protect` field), and its validation is split awkwardly: `deserialize_protect` (lines 59-67) normalizes trailing `/` while `RusteronConfig::validate` (lines 149-161) re-runs `normalize_protect_pattern` on every parsed entry and rejects `\"tests/\"` on manual structs, while `world::matches_protected_prefix` and `world::verify_protected_pattern_ancestors` still defensively check empty/non-normal paths. Wire `field.protect` to callers and unify normalization/validation in a single path (or validated newtype) without redundant re-parsing on `RusteronConfig::parse`."
+    },
+    {
+      "id": "Q4",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/world.rs:185,273,411,466 `fs::symlink_metadata`",
+      "fix": "Four functions (`inspect_gitignore_at`, `collect_workspace`, `verify_protected_pattern_ancestors`, and `law_hash`) repeat the same `fs::symlink_metadata` match distinguishing `ErrorKind::NotFound` from error context, and `law_hash` (line 486) rebuilds a `BTreeSet` from already-sorted `tracked` entries. Extract a small `optional_symlink_metadata(path: &Path) -> Result<Option<fs::Metadata>>` helper and collect `prot_paths` into a `Vec`."
+    },
+    {
+      "id": "LD1",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/config.rs",
+      "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+    }
+  ],
+  "verdict": "OK"
+}

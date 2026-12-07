@@ -1,0 +1,18 @@
+{
+  "worktree_root": "/home/null/Documents/rusteron/.atlas/r-20261206T131553Z-582502e16889/tasks/collapse/worktree",
+  "edition": "2024",
+  "zero_new_crates": true,
+  "scope_paths": [
+    "src/collapse.rs"
+  ],
+  "external_filechange_destructures": false,
+  "world_exports_available": [
+    "CONFIG_FILE_NAME",
+    "read_regular_file_strict",
+    "list_tracked_files",
+    "merkle_hash",
+    "normalize_protect_pattern",
+    "matches_protected_prefix",
+    "law_hash"
+  ]
+}

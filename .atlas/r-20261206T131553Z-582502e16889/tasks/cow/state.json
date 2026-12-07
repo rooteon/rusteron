@@ -1,0 +1,66 @@
+{
+  "run_id": "r-20261206T131553Z-582502e16889/tasks/cow",
+  "created_ts": "2026-12-06T15:08:14Z",
+  "updated_ts": "2026-12-06T16:12:04Z",
+  "current_state": "OUTPUT",
+  "intent": "Node cow of rusteron v1.0 (Proof-Carrying Reality Lattice). Implement Section 2.4 of docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md (commit c13b1e58504440f649fbbb7cdda33613dede81d9) plus Round-7 refinement #2 STRICTLY inside src/cow.rs using Reverse-Time TDD (Proof-First: add failing unit proof tests first, then minimal subtractive \u03b4S=0 Rust implementation): 1) Single UID helper (zero new crates, Rust 2024 compliant): #[cfg(unix)] fn current_uid() -> u32 { unsafe extern \"C\" { fn getuid() -> u32; } unsafe { getuid() } } (non-Unix returns 0). 2) Monotonic run-ID generator: pub fn next_run_id() -> String producing run-{pid}-{millis}-{seq} using a process-global AtomicU64 counter. 3) Delete redundant resolve_cache_root wrapper (updating src/cow.rs:169 unit test to resolve_cache_dir_with_base); expose two unified helpers: - pub fn resolve_cache_dir(source: &Path, subdir: &str) -> Result<PathBuf> (plus private resolve_cache_dir_with_base for unit tests):   enforces base.is_absolute() on BOTH XDG_CACHE_HOME and HOME/.cache (rejecting empty or relative paths);   BEFORE creating any directories inside a candidate base, resolves the candidate's canonical path from its deepest existing ancestor plus remaining normal components and skips any candidate where resolved.starts_with(&canonical_source) (preventing self-recursive CoW cloning AND avoiding empty dir creation inside ws when ws is $HOME or /tmp \u2014 failing closed if no safe cache root outside canonical_source exists);   creates missing path components (<base>/rusteron or <temp>/rusteron-{uid}, then <subdir>) sequentially via DirBuilderExt::mode(0o700) (handling AlreadyExists + verifying symlink_metadata, falling back to temp_dir() if XDG base is unwritable or on a different st_dev);   verifies !is_symlink && is_dir on XDG <subdir> (and no symlink components under base) and !is_symlink && is_dir && uid == current_uid() && (mode & 0o077) == 0 on temp fallback rusteron-{uid} and <subdir>; re-checks !canonical_candidate.starts_with(&canonical_source) after creation. - pub fn all_cache_roots(subdir: &str) -> Result<Vec<PathBuf>>: returns all existing, validated (!is_symlink && is_dir, owner/mode checked on temp fallback, base.is_absolute() enforced on XDG/HOME) XDG and temp fallback directories for subdir (deduplicated). 4) pub fn clone_tree_cow(src: &Path, dst: &Path) -> Result<()>: skips .rusteron entries, copies symlinks non-dereferencing via symlink_metadata/read_link/unix::fs::symlink, skips or fails closed safely on special files (FIFOs/sockets/devices) without hanging, copies regular files via reflink_copy::reflink_or_copy preserving permissions. 5) Per-branch lock in create_superposition: validate ws_hash, run_id, and label are safe single path components (no /, .., ., empty, NUL); create <run_dir> (0700), verify sibling <run_dir>/<label>.lock is absent or regular file via symlink_metadata, open with O_NOFOLLOW|O_NONBLOCK (or symlink_metadata + post-open file.metadata()?.is_file() inside 0700 dir), acquire exclusive File::lock() BEFORE calling clone_tree_cow(&canonical_source, &branch_dir), and hold _lock: File + lock_path: PathBuf inside SuperpositionGuard. On Drop: remove branch_dir, unlink lock_path (safe while fd is open on Unix), then prune empty <run_id> and <short_hash> parent dirs up to runs_root (guaranteeing count_dirs_in(runs_root) == 0 after completion). Zero new Cargo crates; all 46 existing tests (with src/cow.rs:169 updated) + new unit proofs + cargo clippy --all-targets -- -D warnings must pass.",
+  "success_criteria": [
+    "Zero Regression & Self-Hosting: all 46 existing tests pass unchanged (with src/cow.rs:169 updated to resolve_cache_dir_with_base), cargo clippy --all-targets -- -D warnings is clean, Cargo.toml adds zero new crates, and rusteron status passes on /home/null/Documents/rusteron without mutating live W or .rusteron/.",
+    "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+  ],
+  "stages": {
+    "INIT": {
+      "status": "done",
+      "ts": "2026-12-06T15:08:14Z"
+    },
+    "INTENT_CAPTURED": {
+      "status": "done",
+      "ts": "2026-12-06T15:08:14Z"
+    },
+    "TRIAGED": {
+      "status": "done",
+      "ts": "2026-12-06T15:08:14Z"
+    },
+    "GROUNDED": {
+      "status": "done",
+      "ts": "2026-12-06T15:09:56Z"
+    },
+    "CODED": {
+      "status": "done",
+      "ts": "2026-12-06T16:03:11Z"
+    },
+    "VERIFIED": {
+      "status": "done",
+      "ts": "2026-12-06T16:11:49Z"
+    },
+    "REFINE": {
+      "status": "done",
+      "ts": "2026-12-06T15:53:30Z"
+    },
+    "OUTPUT": {
+      "status": "done",
+      "ts": "2026-12-06T16:12:04Z"
+    }
+  },
+  "refine_passes": 2,
+  "draft_ref": "",
+  "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+  "scope_paths": [
+    "src/cow.rs"
+  ],
+  "baseline_sha": "c13b1e58504440f649fbbb7cdda33613dede81d9",
+  "invocation_form": "interactive",
+  "parent_run_id": "r-20261206T131553Z-582502e16889",
+  "owner_session_id": "ag-a0cf85ea-a93e-462e-9242-98434335280f",
+  "external_fact_question": "",
+  "archetype": "feature",
+  "verified_identity": {
+    "refine_pass": 2,
+    "diff_sha256": "23cc19876fdef47aa61bb9bce015513d01f7fd5ffb40aebc54c69d7585e22d6c",
+    "checkpoint": null
+  },
+  "checkpoints": {
+    "CODED": "1b1bc295fe3ad7db1f3ac6cb1b2b6ff95cb45e47"
+  },
+  "final_status": "UNVERIFIED"
+}

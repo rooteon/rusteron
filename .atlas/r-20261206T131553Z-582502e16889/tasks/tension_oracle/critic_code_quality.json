@@ -1,0 +1,50 @@
+{
+  "axis": "standards",
+  "dimensions": {
+    "CORRECTNESS": "yes",
+    "CODE-QUALITY": "yes",
+    "SECURITY": "yes",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes",
+    "TEST-ADEQUACY": "yes"
+  },
+  "defects": [
+    {
+      "id": "Q1",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/tension.rs:32 `TensionIsolation::join`",
+      "fix": "Remove unused `TensionIsolation::join` (lines 31-38), the unused `PartialEq, Eq` derive on `TensionIsolation` (line 21), and the sole test caller `test_tension_isolation_join_is_logical_or` (lines 444-462), or wire `join` into production config handling; no non-test code anywhere in `src/` or `tests/` calls it."
+    },
+    {
+      "id": "Q2",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:485 `find_kv_value_end`",
+      "fix": "Delete the unreachable `scan_structured_depth` branch in `find_kv_value_end` (lines 485-489): its sole caller `redact_kv_in_line` (line 628) already returns early for `in_open_dquote` (line 480) and already runs `scan_structured_depth` at lines 599-625 for every `!in_open_dquote` `[`/`{` value, short-circuiting via `continue` whenever `was_quoted == Some(b'\"') || line.trim_start().starts_with('{')` (lines 602-611) or `return` on unclosed blocks (lines 613-623)."
+    },
+    {
+      "id": "Q3",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:606 `redact_kv_in_line`",
+      "fix": "Deduplicate the four repeated `out.push_str(&line[pos..val_start]); out.push_str(\"[REDACTED]\");` blocks in `redact_kv_in_line` (lines 606-639), for example by emitting once before branching on `find_kv_value_end` in lines 627-639 or extracting value-end/block-state resolution from lines 547-640 into a focused helper."
+    },
+    {
+      "id": "Q4",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/oracle.rs:382 `struct LineBlockState`",
+      "fix": "Replace `LineBlockState`'s mutually exclusive `yaml_block: Option<(usize, bool)>` and `structured_depth: usize` fields with a single `enum` (`None`, `YamlBlock { key_indent: usize, can_own_same_indent_seq: bool }`, `Structured { depth: usize }`) so illegal combined states are unrepresentable and tuple fields are named, matching the state enums used elsewhere in the crate (e.g. `CollapseMode`, `OracleOutcome`)."
+    },
+    {
+      "id": "Q5",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/tension.rs:538 `test_ambient_env_scrub_child`",
+      "fix": "Gate `test_ambient_env_scrub_child` with `#[cfg(target_os = \"linux\")]` to match its sole parent test `test_evaluate_tension_isolated_scrubs_ambient_env_before_setting_tmpdir` (line 577) instead of running an empty no-op test on non-Linux targets."
+    }
+  ],
+  "verdict": "OK",
+  "pass": 2
+}

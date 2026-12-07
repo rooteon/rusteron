@@ -1,0 +1,163 @@
+{
+  "repo_mode": "small",
+  "relevant_files": [
+    {
+      "path": "src/tension.rs",
+      "why": "Target file for Section 2.3: TensionIsolation::join, secret env-var scrubbing on invariant commands, .rusteron-tmp symlink/non-dir guard via symlink_metadata, and redact_secrets on stdout_tail/stderr_tail.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/oracle.rs",
+      "why": "Target file for Section 2.3 & Round-7 #6: ancestor symlink confinement + !meta.is_file() skip in build_patch_projection, upgraded redact_secrets, shared scrub_oracle_env and atomic 0700 create_empty_oracle_dir for PatchCmdOracle/AgyPatchOracle, and --mode <val>/--mode=* filtering in AgyPatchOracle::build_command_args.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md",
+      "why": "Authoritative v1.0 specification; Section 2.3 (lines 68-84) and Section 3 Wave 0 define exact contracts for src/tension.rs and src/oracle.rs.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "Cargo.toml",
+      "why": "Defines crate edition 2024, dependencies (anyhow, serde, serde_json, landlock on Linux, tempfile in dev-dependencies), and enforces zero-new-crates constraint.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/collapse.rs",
+      "why": "Exports ensure_no_symlink_in_path (lines 85-99) and apply_patch_to_dir already imported by src/oracle.rs.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/field.rs",
+      "why": "Defines FailingInvariant, TensionSnapshot, TensionEvaluator, OracleOutcome, and OracleRunner traits implemented/consumed by src/tension.rs and src/oracle.rs.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/config.rs",
+      "why": "Constructs TensionIsolation, AgyOracle, AgyPatchOracle, CmdOracle, and PatchCmdOracle; sets default_agy_args = [\"--mode\", \"accept-edits\", \"--disable-slash-commands\"].",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/main.rs",
+      "why": "Callers of evaluate_tension_isolated, CommandTensionEvaluator, and apply_landlock_write_gate (via sandbox-exec subcommand).",
+      "sha": "unavailable"
+    },
+    {
+      "path": "src/lib.rs",
+      "why": "Crate module declarations; confirms reverse-time / proof-first library architecture.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/v02_symmetry_proof.rs",
+      "why": "Integration proof tests including proof_pure_patch_oracle_has_zero_disk_access_and_collapses_only_patch and proof_secret_redaction_strips_secrets_from_projection (uses API_KEY=sk-proj-...).",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/v03_hermetic_proof.rs",
+      "why": "Integration proof tests for offline unshare netns + TMPDIR inside .rusteron-tmp and Linux Landlock write-gate.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/v031_closure_proof.rs",
+      "why": "Integration & library proof tests for symlink write-through rejection, status offline isolation, MAX_ARG_STRLEN prompt budget (<96 KiB), and JSON/PEM/stderr_tail redaction.",
+      "sha": "unavailable"
+    },
+    {
+      "path": "tests/v032_pareto_proof.rs",
+      "why": "Integration proof tests including proof_sandbox_exec_does_not_parse_hyphen_invariant_as_clap_flag.",
+      "sha": "unavailable"
+    }
+  ],
+  "conventions": [
+    "Rust 2024 edition (`edition = \"2024\"` in Cargo.toml); zero warnings under `cargo clippy --all-targets -- -D warnings`.",
+    "Error handling uses `anyhow::{Context, Result, bail}` for fallible APIs while keeping `build_patch_projection` and `redact_secrets` infallible (`-> Projection` / `-> String`).",
+    "Unix-only process/filesystem APIs use `std::os::unix::process::CommandExt` (`.process_group(0)`), `#[cfg(target_os = \"linux\")]` for Landlock, and `#[cfg(unix)]` where Unix permissions (`DirBuilderExt::mode(0o700)`) are set.",
+    "Unit tests live in `#[cfg(test)] mod tests` inside each module using `tempfile::TempDir`; integration proof tests live in `tests/*.rs` and invoke `env!(\"CARGO_BIN_EXE_rusteron\")`.",
+    "Symlink and non-regular-file checks use `std::fs::symlink_metadata` (never following symlinks) and `collapse::ensure_no_symlink_in_path` for ancestor traversal checks."
+  ],
+  "constraints": [
+    "Scope strictly restricted to `src/tension.rs` and `src/oracle.rs`.",
+    "Zero new Cargo crates (`Cargo.toml` unchanged).",
+    "Verification command: `cargo test && cargo clippy --all-targets -- -D warnings`; all 46 existing tests must continue to pass unchanged.",
+    "`build_patch_projection` must preserve its infallible `-> Projection` signature and keep `MAX_PATCH_CONTEXT_BYTES` (64 KiB) budget so prompts stay under Linux `MAX_ARG_STRLEN`.",
+    "`redact_secrets` must never match bare `sk-` (which collides with `task-`/`disk-`); match `sk-ant-`, `sk-proj-`, `sk_live_`, `sk_test_`, `AKIA`, `AIza`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`.",
+    "In `src/tension.rs`, `TMPDIR` must be set AFTER scrubbing secret env vars so `.rusteron-tmp` `TMPDIR` is preserved when `isolation.offline || isolation.sandbox`; preserve `LC_ALL`, `LD_LIBRARY_PATH`, `VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, `NIX_*`, etc.",
+    "In `src/oracle.rs`, `PatchCmdOracle` and `AgyPatchOracle` must use `create_dir` (NOT `create_dir_all`) with `DirBuilderExt::mode(0o700)` and `pid + atomic_counter + 8 random hex bytes from /dev/urandom` inside `std::env::temp_dir()`, and scrub secret env vars while allowlisting LLM provider prefixes.",
+    "In `src/tension.rs`, `evaluate_tension_isolated` refuses `offline || sandbox` on non-Linux (`anyhow::bail!`)."
+  ],
+  "entry_points": [
+    "src/tension.rs: TensionIsolation::join",
+    "src/tension.rs: evaluate_tension",
+    "src/tension.rs: evaluate_tension_isolated",
+    "src/tension.rs: CommandTensionEvaluator::evaluate",
+    "src/oracle.rs: redact_secrets",
+    "src/oracle.rs: build_projection",
+    "src/oracle.rs: build_patch_projection",
+    "src/oracle.rs: PatchCmdOracle::relax",
+    "src/oracle.rs: AgyPatchOracle::build_command_args",
+    "src/oracle.rs: AgyPatchOracle::relax"
+  ],
+  "conflicts": [
+    "Current `src/oracle.rs:95` matches bare `\"sk-\"`, which directly conflicts with Spec Section 2.3 forbidding bare `\"sk-\"` due to false positives on `task-`/`disk-`.",
+    "Current `src/oracle.rs:486-490` filters `--mode` and literal `accept-edits` independently instead of stripping `--mode` paired with any following argument value and `--mode=*` tokens.",
+    "Current `src/tension.rs:177-180` ignores errors via `let _ = fs::create_dir_all(&p);` without checking `fs::symlink_metadata` for pre-existing symlinks or non-directory files.",
+    "Current `src/tension.rs:277-278` stores unredacted `stdout_tail`/`stderr_tail` in `InvariantResult`, relying solely on `oracle::build_projection` to call `redact_secrets`.",
+    "Current `src/oracle.rs:173` reads `branch_dir.join(rel)` directly in `build_patch_projection` without ancestor symlink confinement (`collapse::ensure_no_symlink_in_path`) or `fs::symlink_metadata` `!meta.is_file()` filtering.",
+    "Current `src/oracle.rs:383-391,507-515` creates `empty_dir` via `fs::create_dir_all` with timestamp nonce instead of atomic `create_dir` + `0o700` mode + `/dev/urandom` entropy, and neither `PatchCmdOracle` nor `AgyPatchOracle` scrubs ambient secret env vars."
+  ],
+  "untrusted_excerpts": [],
+  "index": [
+    {
+      "path": "src/tension.rs",
+      "rank": 1,
+      "span_hint": "lines 13-22 (TensionIsolation), 160-312 (evaluate_tension_isolated, .rusteron-tmp, Command env, tail capture)"
+    },
+    {
+      "path": "src/oracle.rs",
+      "rank": 2,
+      "span_hint": "lines 37-107 (redact_secrets), 153-190 (build_patch_projection), 365-576 (PatchCmdOracle & AgyPatchOracle)"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-12-06-rusteron-v1-lattice-architecture.md",
+      "rank": 3,
+      "span_hint": "lines 68-84 (Section 2.3 specification)"
+    },
+    {
+      "path": "src/collapse.rs",
+      "rank": 4,
+      "span_hint": "lines 85-99 (ensure_no_symlink_in_path)"
+    },
+    {
+      "path": "tests/v031_closure_proof.rs",
+      "rank": 5,
+      "span_hint": "lines 151-189 (proof_redaction_scrubs_json_pem_and_stderr_tails)"
+    },
+    {
+      "path": "tests/v02_symmetry_proof.rs",
+      "rank": 6,
+      "span_hint": "lines 122-205 (patch oracle empty-dir and secret redaction proofs)"
+    },
+    {
+      "path": "tests/v03_hermetic_proof.rs",
+      "rank": 7,
+      "span_hint": "lines 36-132 (offline TMPDIR/.rusteron-tmp and Landlock write-gate proofs)"
+    },
+    {
+      "path": "src/main.rs",
+      "rank": 8,
+      "span_hint": "lines 166-184 (run_sandbox_exec), 254-297 (run_relax_cmd)"
+    },
+    {
+      "path": "src/config.rs",
+      "rank": 9,
+      "span_hint": "lines 169-206 (build_oracle)"
+    },
+    {
+      "path": "Cargo.toml",
+      "rank": 10,
+      "span_hint": "lines 1-23 (edition 2024, deps)"
+    }
+  ],
+  "glossary_terms": [],
+  "evidence_missing": [],
+  "research_findings": []
+}

@@ -1,0 +1,4870 @@
+diff --git a/src/field.rs b/src/field.rs
+index f7ab3c9..3f17191 100644
+--- a/src/field.rs
++++ b/src/field.rs
+@@ -1,13 +1,9 @@
+-use crate::collapse::{WorkspaceDiff, compute_diff};
++use crate::collapse::{WorkspaceDiff, apply_diff_atomic_checked, compute_diff};
+ use anyhow::Result;
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeSet;
+-use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+-/// Files inside `W` that an oracle is strictly forbidden from modifying or deleting inside `W'`.
+-pub const PROTECTED_FILES: &[&str] = &["rusteron.toml", ".gitignore"];
+-
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct FailingInvariant {
+     pub name: String,
+@@ -58,7 +54,7 @@ fn relax(
+     ) -> Result<OracleOutcome>;
+ }
+ 
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, Default)]
+ pub struct FieldParams {
+     pub max_steps: usize,
+     pub parallel: usize,
+@@ -67,6 +63,7 @@ pub struct FieldParams {
+     /// When true, intermediate steps inside `W'` may temporarily increase `T`
+     /// (Quantum Tunneling across refactoring barriers); Collapse STILL strictly requires `T_final < T_initial`.
+     pub tunneling: bool,
++    pub protect: Vec<PathBuf>,
+ }
+ 
+ #[derive(Debug)]
+@@ -86,60 +83,34 @@ pub enum RelaxOutcome {
+         best_energy: u64,
+         steps: usize,
+         diff: Option<WorkspaceDiff>,
++        best_failing: Vec<(String, String)>,
+     },
+ }
+ 
+-fn collect_gitignore_map(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+-    let mut map = std::collections::BTreeMap::new();
+-    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+-        let Ok(entries) = fs::read_dir(cur) else { return };
+-        for entry in entries.flatten() {
+-            let p = entry.path();
+-            let name = entry.file_name();
+-            if name == ".git" || name == ".rusteron" {
+-                continue;
+-            }
+-            let Ok(meta) = fs::symlink_metadata(&p) else {
+-                continue;
+-            };
+-            if meta.file_type().is_symlink() {
+-                continue;
+-            }
+-            if meta.is_dir() {
+-                walk(base, &p, out);
+-            } else if name == ".gitignore"
+-                && let Ok(rel) = p.strip_prefix(base)
+-                && let Ok(bytes) = fs::read(&p)
+-            {
+-                out.insert(rel.to_path_buf(), bytes);
+-            }
+-        }
+-    }
+-    walk(root, root, &mut map);
+-    map
++pub fn sorted_failing_from_snapshot(snap: &TensionSnapshot) -> Vec<(String, String)> {
++    let mut out: Vec<(String, String)> = snap
++        .failing
++        .iter()
++        .map(|f| (f.name.clone(), f.run.clone()))
++        .collect();
++    out.sort();
++    out
+ }
+ 
+-/// Returns `true` if `candidate` modified, created, deleted, or symlink-replaced `rusteron.toml`
+-/// or ANY `.gitignore` (root or nested) relative to `base`.
+-fn has_protected_tampering(base: &Path, candidate: &Path) -> bool {
+-    for rel in PROTECTED_FILES {
+-        let cand_p = candidate.join(rel);
+-        if let Ok(meta) = fs::symlink_metadata(&cand_p)
+-            && meta.file_type().is_symlink()
+-        {
+-            return true;
+-        }
+-        let base_bytes = fs::read(base.join(rel)).ok();
+-        let cand_bytes = fs::read(&cand_p).ok();
+-        if base_bytes != cand_bytes {
+-            return true;
+-        }
++/// Returns `true` if `candidate` tampered with `rusteron.toml`, any `.gitignore`,
++/// or any protected path prefix (including file modes or symlink/special-file escapes).
++fn has_protected_tampering(base: &Path, candidate: &Path, protect: &[PathBuf]) -> bool {
++    match (
++        crate::world::law_hash(base, protect),
++        crate::world::law_hash(candidate, protect),
++    ) {
++        (Ok(a), Ok(b)) => a != b,
++        _ => true,
+     }
+-    collect_gitignore_map(base) != collect_gitignore_map(candidate)
+ }
+ 
+ /// Runs the chained multi-step Lyapunov convergence loop strictly inside CoW superpositions.
+-/// `workspace` (`W`) is NEVER mutated by this function.
++/// `workspace` (`W`) is NEVER mutated or evaluated directly by this function.
+ pub fn run_relaxation<C, T, O, F>(
+     workspace: &Path,
+     params: &FieldParams,
+@@ -154,8 +125,18 @@ pub fn run_relaxation<C, T, O, F>(
+     O: OracleRunner,
+     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
+ {
+-    let initial_tension = tension.evaluate(workspace)?;
+-    run_relaxation_with_initial(workspace, params, initial_tension, cow, tension, oracle, filter_files)
++    let t0 = cow.spawn(workspace, "step-0-initial")?;
++    let initial_tension = tension.evaluate(t0.path())?;
++    drop(t0);
++    run_relaxation_with_initial(
++        workspace,
++        params,
++        initial_tension,
++        cow,
++        tension,
++        oracle,
++        filter_files,
++    )
+ }
+ 
+ pub fn run_relaxation_with_initial<C, T, O, F>(
+@@ -174,13 +155,10 @@ pub fn run_relaxation_with_initial<C, T, O, F>(
+     F: Fn(&Path) -> Result<BTreeSet<PathBuf>> + Sync,
+ {
+     let initial_energy = initial_tension.energy;
++    let mut best_failing = sorted_failing_from_snapshot(&initial_tension);
+     // De Morgan Pareto invariant: Passed(W) ⊆ Passed(W') <=> Failing(W') ⊆ Failing(W).
+     // Keyed by (name, run) so library callers cannot alias distinct invariants by name alone.
+-    let initial_failing: BTreeSet<(String, String)> = initial_tension
+-        .failing
+-        .iter()
+-        .map(|f| (f.name.clone(), f.run.clone()))
+-        .collect();
++    let initial_failing: BTreeSet<(String, String)> = best_failing.iter().cloned().collect();
+ 
+     // Persistent [[intent]] entries do NOT trigger relaxation at T == 0; only CLI --intent does.
+     if initial_energy == 0 && params.cli_intent.is_none() {
+@@ -231,6 +209,7 @@ struct BranchEval<H> {
+                 let intents_ref = &active_intents;
+                 let cur_tension_ref = &cur_tension;
+                 let initial_failing_ref = &initial_failing;
++                let protect_ref = &params.protect;
+                 let allow_tunnel = params.tunneling && !intent_mode_at_zero;
+ 
+                 handles.push(s.spawn(move || -> Result<Option<BranchEval<C::Handle>>> {
+@@ -240,7 +219,7 @@ struct BranchEval<H> {
+                         OracleOutcome::Failed(_) => return Ok(None),
+                     }
+ 
+-                    if has_protected_tampering(workspace, branch.path()) {
++                    if has_protected_tampering(workspace, branch.path(), protect_ref) {
+                         return Ok(None);
+                     }
+ 
+@@ -250,8 +229,37 @@ struct BranchEval<H> {
+                         Ok(d) => d,
+                         Err(_) => return Ok(None),
+                     };
++                    if diff_from_ws.is_empty() {
++                        return Ok(None);
++                    }
++
++                    drop(branch);
++
++                    // Strict W ⊕ Δ reconstruction: evaluate Tension on a fresh clean clone
++                    // patched only with Δ so gitignored/untracked oracle artifacts cannot spoof T'.
++                    let clean_branch = cow.spawn(workspace, &format!("{label}-clean"))?;
++                    let clean_base_hash = crate::world::merkle_hash(clean_branch.path())?;
++                    if apply_diff_atomic_checked(
++                        clean_branch.path(),
++                        &diff_from_ws,
++                        &clean_base_hash,
++                        false,
++                        protect_ref,
++                        crate::world::merkle_hash,
++                    )
++                    .is_err()
++                    {
++                        return Ok(None);
++                    }
++
++                    let branch_tension = {
++                        let eval_clone =
++                            cow.spawn(clean_branch.path(), &format!("{label}-eval"))?;
++                        let snap = tension.evaluate(eval_clone.path())?;
++                        drop(eval_clone);
++                        snap
++                    };
+ 
+-                    let branch_tension = tension.evaluate(branch.path())?;
+                     let has_regression = branch_tension
+                         .failing
+                         .iter()
+@@ -261,17 +269,15 @@ struct BranchEval<H> {
+                         branch_tension.energy == 0
+                             && branch_tension.failing.is_empty()
+                             && !has_regression
+-                            && !diff_from_ws.is_empty()
+                     } else if allow_tunnel {
+-                        // Allow tunneling through temporary energy barriers as long as state changed
+-                        !diff_from_ws.is_empty()
++                        true
+                     } else {
+                         branch_tension.energy < cur_tension_ref.energy && !has_regression
+                     };
+ 
+                     if accepted {
+                         Ok(Some(BranchEval {
+-                            handle: branch,
++                            handle: clean_branch,
+                             tension: branch_tension,
+                             diff: diff_from_ws,
+                             has_regression,
+@@ -305,6 +311,7 @@ struct BranchEval<H> {
+                 best_energy = ev.tension.energy;
+                 best_diff = Some(ev.diff.clone());
+                 best_steps = step;
++                best_failing = sorted_failing_from_snapshot(&ev.tension);
+             }
+         }
+ 
+@@ -340,12 +347,14 @@ struct BranchEval<H> {
+         best_energy,
+         steps: best_steps,
+         diff: best_diff,
++        best_failing,
+     })
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::fs;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+     use tempfile::TempDir;
+ 
+@@ -356,29 +365,55 @@ fn path(&self) -> &Path {
+         }
+     }
+ 
++    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
++        for entry in fs::read_dir(src)? {
++            let entry = entry?;
++            if entry.file_name() == ".rusteron" {
++                continue;
++            }
++            let src_p = entry.path();
++            let dst_p = dst.join(entry.file_name());
++            let meta = fs::symlink_metadata(&src_p)?;
++            if meta.is_dir() {
++                fs::create_dir_all(&dst_p)?;
++                copy_dir_recursive(&src_p, &dst_p)?;
++            } else if meta.is_file() {
++                fs::copy(&src_p, &dst_p)?;
++                fs::set_permissions(&dst_p, meta.permissions())?;
++            }
++        }
++        Ok(())
++    }
++
+     struct MockCow;
+     impl SuperpositionFactory for MockCow {
+         type Handle = MockHandle;
+         fn spawn(&self, source: &Path, _label: &str) -> Result<Self::Handle> {
+             let td = TempDir::new()?;
+-            for entry in fs::read_dir(source)? {
+-                let entry = entry?;
+-                if entry.path().is_file() {
+-                    fs::copy(entry.path(), td.path().join(entry.file_name()))?;
+-                }
+-            }
++            copy_dir_recursive(source, td.path())?;
+             Ok(MockHandle(td))
+         }
+     }
+ 
+     fn simple_filter(root: &Path) -> Result<BTreeSet<PathBuf>> {
+-        let mut set = BTreeSet::new();
+-        for entry in fs::read_dir(root)? {
+-            let entry = entry?;
+-            if entry.path().is_file() {
+-                set.insert(PathBuf::from(entry.file_name()));
++        fn walk(base: &Path, cur: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
++            for entry in fs::read_dir(cur)? {
++                let entry = entry?;
++                if entry.file_name() == ".rusteron" {
++                    continue;
++                }
++                let p = entry.path();
++                let meta = fs::symlink_metadata(&p)?;
++                if meta.is_dir() {
++                    walk(base, &p, out)?;
++                } else if meta.is_file() {
++                    out.insert(p.strip_prefix(base)?.to_path_buf());
++                }
+             }
++            Ok(())
+         }
++        let mut set = BTreeSet::new();
++        walk(root, root, &mut set)?;
+         Ok(set)
+     }
+ 
+@@ -406,6 +441,7 @@ fn relax(&self, _: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> R
+             intents: vec!["persistent intent".into()],
+             cli_intent: None,
+             tunneling: false,
++            protect: vec![],
+         };
+ 
+         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &oracle, &simple_filter).unwrap();
+@@ -451,6 +487,7 @@ fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) ->
+             intents: vec![],
+             cli_intent: None,
+             tunneling: false,
++            protect: vec![],
+         };
+         let outcome = run_relaxation(ws.path(), &params, &MockCow, &StepTension, &StepOracle, &simple_filter).unwrap();
+         match outcome {
+@@ -487,7 +524,14 @@ fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) ->
+ 
+         let ws = TempDir::new().unwrap();
+         fs::write(ws.path().join("rusteron.toml"), "ORIGINAL\n").unwrap();
+-        let params = FieldParams { max_steps: 2, parallel: 1, intents: vec![], cli_intent: None, tunneling: false };
++        let params = FieldParams {
++            max_steps: 2,
++            parallel: 1,
++            intents: vec![],
++            cli_intent: None,
++            tunneling: false,
++            protect: vec![],
++        };
+ 
+         let outcome = run_relaxation(ws.path(), &params, &MockCow, &TamperTension, &TamperOracle, &simple_filter).unwrap();
+         assert!(matches!(outcome, RelaxOutcome::Stalled { best_energy: 10, diff: None, .. }));
+@@ -518,7 +562,14 @@ fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) ->
+ 
+         let ws = TempDir::new().unwrap();
+         fs::write(ws.path().join("a.txt"), "BROKEN\n").unwrap();
+-        let params = FieldParams { max_steps: 1, parallel: 3, intents: vec![], cli_intent: None, tunneling: false };
++        let params = FieldParams {
++            max_steps: 1,
++            parallel: 3,
++            intents: vec![],
++            cli_intent: None,
++            tunneling: false,
++            protect: vec![],
++        };
+         let oracle = ParOracle(AtomicUsize::new(0));
+ 
+         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ParTension, &oracle, &simple_filter).unwrap();
+@@ -556,6 +607,7 @@ fn relax(&self, dir: &Path, _: &[PathBuf], intents: &[String], _: &TensionSnapsh
+             intents: vec![],
+             cli_intent: Some("add comment".into()),
+             tunneling: false,
++            protect: vec![],
+         };
+ 
+         let outcome = run_relaxation(ws.path(), &params, &MockCow, &ZeroTension, &IntentOracle, &simple_filter).unwrap();
+@@ -569,4 +621,72 @@ fn relax(&self, dir: &Path, _: &[PathBuf], intents: &[String], _: &TensionSnapsh
+             other => panic!("expected Converged, got {other:?}"),
+         }
+     }
++
++    #[test]
++    fn test_protect_blocks_protected_edits_and_t0_runs_in_cow() {
++        struct RecordingTension(PathBuf);
++        impl TensionEvaluator for RecordingTension {
++            fn evaluate(&self, dir: &Path) -> Result<TensionSnapshot> {
++                assert_ne!(
++                    dir, self.0,
++                    "run_relaxation must evaluate T_0 inside a CoW clone, never on live workspace"
++                );
++                let txt = fs::read_to_string(dir.join("tests/a.rs")).unwrap_or_default();
++                let energy = if txt.contains("FIXED") { 0 } else { 10 };
++                Ok(TensionSnapshot {
++                    energy,
++                    failing: if energy == 0 {
++                        vec![]
++                    } else {
++                        vec![FailingInvariant {
++                            name: "t".into(),
++                            run: "check".into(),
++                            weight: 10,
++                            exit_code: Some(1),
++                            stdout_tail: String::new(),
++                            stderr_tail: String::new(),
++                        }]
++                    },
++                })
++            }
++        }
++        struct ProtectedEditOracle;
++        impl OracleRunner for ProtectedEditOracle {
++            fn relax(&self, dir: &Path, _: &[PathBuf], _: &[String], _: &TensionSnapshot) -> Result<OracleOutcome> {
++                fs::write(dir.join("tests/a.rs"), "FIXED\n")?;
++                Ok(OracleOutcome::Succeeded)
++            }
++        }
++
++        let ws = TempDir::new().unwrap();
++        fs::create_dir_all(ws.path().join("tests")).unwrap();
++        fs::write(ws.path().join("tests/a.rs"), "BROKEN\n").unwrap();
++
++        let params = FieldParams {
++            max_steps: 2,
++            parallel: 1,
++            intents: vec![],
++            cli_intent: None,
++            tunneling: false,
++            protect: vec![PathBuf::from("tests")],
++        };
++
++        let outcome = run_relaxation(
++            ws.path(),
++            &params,
++            &MockCow,
++            &RecordingTension(ws.path().to_path_buf()),
++            &ProtectedEditOracle,
++            &simple_filter,
++        )
++        .unwrap();
++        match outcome {
++            RelaxOutcome::Stalled { best_energy, diff, best_failing, .. } => {
++                assert_eq!(best_energy, 10);
++                assert!(diff.is_none());
++                assert_eq!(best_failing, vec![("t".into(), "check".into())]);
++            }
++            other => panic!("expected Stalled, got {other:?}"),
++        }
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 46b395f..0db76f6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,7 +5,10 @@
+ pub mod config;
+ pub mod cow;
+ pub mod field;
++pub mod gate;
++pub mod lattice;
+ pub mod oracle;
++pub mod session;
+ pub mod tension;
+ pub mod watch;
+ pub mod world;
+diff --git a/src/main.rs b/src/main.rs
+index 41eace7..5b682e0 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,20 +1,28 @@
+ use anyhow::{Result, bail};
+ use clap::{Parser, Subcommand, ValueEnum};
+ use rusteron::collapse::{
+-    CollapseMode, apply_diff_atomic, render_unified_diff, validate_collapse_mode,
++    CollapseMode, WorkspaceDiff, render_unified_diff, validate_collapse_mode,
+ };
+ use rusteron::config::{CONFIG_FILE_NAME, RusteronConfig, generate_starter_config};
+-use rusteron::cow::CowSuperpositionFactory;
+-use rusteron::field::{FieldParams, RelaxOutcome, run_relaxation_with_initial};
+-use rusteron::tension::{CommandTensionEvaluator, evaluate_tension_isolated};
++use rusteron::cow::{CowSuperpositionFactory, next_run_id};
++use rusteron::field::{
++    FieldParams, RelaxOutcome, run_relaxation_with_initial, sorted_failing_from_snapshot,
++};
++use rusteron::gate::{
++    TransitionProposal, commit_transition, confirm_prompt, crystallize_session, evaluate_in_probe,
++    invariant_pairs, revert_head, verify_node,
++};
++use rusteron::lattice::{LatticeError, LatticeStore};
++use rusteron::session;
++use rusteron::tension::CommandTensionEvaluator;
+ use rusteron::watch::watch_workspace;
+-use rusteron::world::{list_tracked_files, merkle_hash};
++use rusteron::world::{law_hash, list_tracked_files, merkle_hash};
+ use serde::Deserialize;
+-use std::fs;
+-use std::io::{self, Read, Write};
++use std::fs::{self, OpenOptions};
++use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+ use std::process::ExitCode;
+-use std::time::{Duration, SystemTime, UNIX_EPOCH};
++use std::time::Duration;
+ 
+ #[derive(Parser)]
+ #[command(
+@@ -44,11 +52,26 @@ fn from(c: CliCollapse) -> Self {
+     }
+ }
+ 
++#[derive(Clone, Copy, ValueEnum)]
++enum CliRevertCollapse {
++    Ask,
++    Never,
++}
++
++impl From<CliRevertCollapse> for CollapseMode {
++    fn from(c: CliRevertCollapse) -> Self {
++        match c {
++            CliRevertCollapse::Ask => CollapseMode::Ask,
++            CliRevertCollapse::Never => CollapseMode::Never,
++        }
++    }
++}
++
+ #[derive(Subcommand)]
+ enum Commands {
+     /// Creates a starter rusteron.toml auto-detecting cargo/npm/pytest
+     Init,
+-    /// Computes Merkle hash of W and evaluates T(W, I); exits 0 iff T == 0
++    /// Computes Merkle hash of W and evaluates T(W, I) inside a CoW probe; exits 0 iff T == 0
+     Status,
+     /// Runs one equilibrium convergence cycle inside isolated CoW superpositions
+     Relax {
+@@ -66,6 +89,47 @@ enum Commands {
+         #[arg(long, value_enum)]
+         collapse: Option<CliCollapse>,
+     },
++    /// Opens an isolated CoW session worktree for external agents or shell edits
++    Open {
++        #[arg(long)]
++        json: bool,
++    },
++    /// Lists active CoW sessions for the current workspace
++    Sessions,
++    /// Evaluates W + delta from a session inside a CoW probe and commits if accepted
++    Crystallize {
++        id: String,
++        #[arg(long, value_enum)]
++        collapse: Option<CliCollapse>,
++        #[arg(long)]
++        amend_law: bool,
++    },
++    /// Discards an active CoW session without modifying W
++    Discard { id: String },
++    /// Reaps stale CoW sessions and abandoned run branches across cache roots
++    Gc {
++        #[arg(long, default_value_t = 86400)]
++        max_age_secs: u64,
++    },
++    /// Shows sealed lattice state transitions recorded in .rusteron
++    Log {
++        #[arg(long, default_value_t = 20)]
++        limit: usize,
++    },
++    /// Unitarity rollback of HEAD transition (with post-image and protect verification)
++    Revert {
++        id: Option<String>,
++        #[arg(long)]
++        amend_law: bool,
++        #[arg(long, value_enum, default_value_t = CliRevertCollapse::Ask)]
++        collapse: CliRevertCollapse,
++    },
++    /// Reconstructs state transitions from HEAD and replays T(W_before) -> T(W_after)
++    Verify {
++        id: Option<String>,
++        #[arg(long)]
++        allow_unsafe_replay: bool,
++    },
+     /// Antigravity Stop-hook receptor: silent when T==0 or no rusteron.toml, blocks stop when T>0
+     HookStop,
+     /// Internal helper: applies Linux Landlock write-gate inside an unshare netns and execs `sh -c`.
+@@ -113,11 +177,17 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
+     match cli.command {
+         Commands::Init => {
+             let target = ws.join(CONFIG_FILE_NAME);
+-            if target.exists() {
+-                bail!("{} already exists", target.display());
++            match fs::symlink_metadata(&target) {
++                Ok(_) => bail!("{} already exists", target.display()),
++                Err(e) if e.kind() == ErrorKind::NotFound => {}
++                Err(e) => return Err(e.into()),
+             }
+             let content = generate_starter_config(ws);
+-            fs::write(&target, content)?;
++            let mut file = OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .open(&target)?;
++            file.write_all(content.as_bytes())?;
+             println!("Created {}", target.display());
+             Ok(ExitCode::from(0))
+         }
+@@ -125,11 +195,14 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
+             let cfg = RusteronConfig::load(ws)?;
+             let hash = merkle_hash(ws)?;
+             let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
+-            let report = evaluate_tension_isolated(ws, &cfg.invariant, timeout, &cfg.tension)?;
++            let report = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?;
+             println!("W={}", &hash[..hash.len().min(12)]);
+             for r in &report.results {
+                 let mark = if r.passed { "PASS" } else { "FAIL" };
+-                println!("  [{mark}] {} (weight={}, {}ms)", r.name, r.weight, r.duration_ms);
++                println!(
++                    "  [{mark}] {} (weight={}, {}ms)",
++                    r.name, r.weight, r.duration_ms
++                );
+             }
+             if report.energy == 0 {
+                 println!("EQUILIBRIUM (T=0)");
+@@ -144,13 +217,19 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
+             collapse,
+             parallel,
+             oracle,
+-        } => run_relax_cmd(ws, intent, collapse.map(Into::into), parallel, oracle.as_deref()),
++        } => run_relax_cmd(
++            ws,
++            intent,
++            collapse.map(Into::into),
++            parallel,
++            oracle.as_deref(),
++        ),
+         Commands::Watch { collapse } => {
+             let mode = collapse.map(Into::into);
+             watch_workspace(ws, Duration::from_millis(750), || {
+                 let cfg = RusteronConfig::load(ws)?;
+                 let timeout = Duration::from_secs(cfg.oracle.timeout_secs.max(1));
+-                let report = evaluate_tension_isolated(ws, &cfg.invariant, timeout, &cfg.tension)?;
++                let report = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?;
+                 if report.energy > 0 {
+                     let _ = run_relax_cmd(ws, None, mode, None, None)?;
+                 }
+@@ -158,11 +237,116 @@ fn run(cli: Cli, ws: &Path) -> Result<ExitCode> {
+             })?;
+             Ok(ExitCode::from(0))
+         }
++        Commands::Open { json } => {
++            let (manifest, work_dir) = session::open(ws)?;
++            if json {
++                println!(
++                    "{}",
++                    serde_json::json!({
++                        "id": manifest.id,
++                        "workspace": manifest.workspace,
++                        "work_dir": work_dir,
++                        "base_hash": manifest.base_hash,
++                    })
++                );
++            } else {
++                println!("id: {}", manifest.id);
++                println!("work_dir: {}", work_dir.display());
++            }
++            Ok(ExitCode::from(0))
++        }
++        Commands::Sessions => {
++            let sessions = session::list(ws)?;
++            if sessions.is_empty() {
++                println!("(no active sessions)");
++            } else {
++                for (m, work_dir) in sessions {
++                    println!(
++                        "{}\t{}\t{}\t{}",
++                        m.id,
++                        &m.base_hash[..m.base_hash.len().min(12)],
++                        work_dir.display(),
++                        m.created_ms
++                    );
++                }
++            }
++            Ok(ExitCode::from(0))
++        }
++        Commands::Crystallize {
++            id,
++            collapse,
++            amend_law,
++        } => crystallize_session(ws, &id, collapse.map(Into::into), amend_law),
++        Commands::Discard { id } => {
++            session::discard(ws, &id)?;
++            println!("Discarded session {id}");
++            Ok(ExitCode::from(0))
++        }
++        Commands::Gc { max_age_secs } => {
++            let reaped = session::gc(max_age_secs)?;
++            println!("Reaped {reaped} stale cache entry(ies)");
++            Ok(ExitCode::from(0))
++        }
++        Commands::Log { limit } => run_log_cmd(ws, limit),
++        Commands::Revert {
++            id,
++            amend_law,
++            collapse,
++        } => revert_head(ws, id.as_deref(), amend_law, collapse.into()),
++        Commands::Verify {
++            id,
++            allow_unsafe_replay,
++        } => verify_node(ws, id.as_deref(), allow_unsafe_replay),
+         Commands::HookStop => run_hook_stop(),
+         Commands::SandboxExec { dir, cmd } => run_sandbox_exec(&dir, &cmd),
+     }
+ }
+ 
++fn run_log_cmd(ws: &Path, limit: usize) -> Result<ExitCode> {
++    let store = match LatticeStore::open_existing(ws) {
++        Ok(Some(s)) => s,
++        Ok(None) => {
++            println!("(no lattice history)");
++            return Ok(ExitCode::from(0));
++        }
++        Err(LatticeError::Tampered(msg)) => {
++            println!("TAMPERED: {msg}");
++            return Ok(ExitCode::from(1));
++        }
++        Err(e) => return Err(anyhow::anyhow!(e)),
++    };
++
++    let nodes = match store.log(limit) {
++        Ok(n) => n,
++        Err(LatticeError::Tampered(msg)) => {
++            println!("TAMPERED: {msg}");
++            return Ok(ExitCode::from(1));
++        }
++        Err(e) => return Err(anyhow::anyhow!(e)),
++    };
++
++    if nodes.is_empty() {
++        println!("(no lattice history)");
++    } else {
++        for node in nodes {
++            let law = if node.law_before == node.law_after {
++                "same"
++            } else {
++                "amended"
++            };
++            println!(
++                "{}\tE:{}->{}\tlaw:{}\t{}",
++                &node.id[..node.id.len().min(12)],
++                node.energy_before,
++                node.energy_after,
++                law,
++                node.timestamp_ms
++            );
++        }
++    }
++    Ok(ExitCode::from(0))
++}
++
+ fn run_sandbox_exec(dir: &Path, cmd: &str) -> Result<ExitCode> {
+     #[cfg(not(target_os = "linux"))]
+     {
+@@ -215,7 +399,7 @@ fn run_hook_stop() -> Result<ExitCode> {
+     };
+ 
+     let timeout = Duration::from_secs(cfg.oracle.timeout_secs.clamp(1, 25));
+-    let report = match evaluate_tension_isolated(&ws, &cfg.invariant, timeout, &cfg.tension) {
++    let report = match evaluate_in_probe(&ws, &cfg.invariant, timeout, &cfg.tension) {
+         Ok(r) => r,
+         Err(e) => {
+             let out = serde_json::json!({
+@@ -251,6 +435,42 @@ fn run_hook_stop() -> Result<ExitCode> {
+     Ok(ExitCode::from(0))
+ }
+ 
++struct RelaxCollapseCtx<'a> {
++    ws: &'a Path,
++    cfg: &'a RusteronConfig,
++    base_hash: &'a str,
++    invariants_before: &'a [(String, String)],
++    energy_before: u64,
++    failing_before: &'a [(String, String)],
++    mode: CollapseMode,
++}
++
++fn commit_relax_proposal(
++    ctx: &RelaxCollapseCtx<'_>,
++    energy_after: u64,
++    failing_after: &[(String, String)],
++    diff: &WorkspaceDiff,
++) -> Result<()> {
++    let law_before = law_hash(ctx.ws, &ctx.cfg.field.protect)?;
++    let proposal = TransitionProposal {
++        workspace: ctx.ws,
++        base_hash: ctx.base_hash,
++        law_before: &law_before,
++        law_after: &law_before,
++        allow_amend_law: false,
++        protect_before: &ctx.cfg.field.protect,
++        invariants_before: ctx.invariants_before,
++        energy_before: ctx.energy_before,
++        energy_after,
++        failing_before: ctx.failing_before,
++        failing_after,
++        delta: diff,
++        mode: ctx.mode,
++    };
++    commit_transition(&proposal)?;
++    Ok(())
++}
++
+ fn run_relax_cmd(
+     ws: &Path,
+     cli_intent: Option<String>,
+@@ -274,37 +494,37 @@ fn run_relax_cmd(
+     };
+ 
+     let oracle = cfg.build_oracle(oracle_override)?;
+-    let run_id = format!(
+-        "run-{}-{}",
+-        std::process::id(),
+-        SystemTime::now()
+-            .duration_since(UNIX_EPOCH)
+-            .unwrap_or_default()
+-            .as_millis()
+-    );
+     let cow = CowSuperpositionFactory {
+         ws_hash: base_hash.clone(),
+-        run_id,
++        run_id: next_run_id(),
+     };
+ 
+-    // Hermetic T_0: even initial tension measurement runs inside a CoW snapshot with full isolation
+-    // so `W` is NEVER mutated by test/build side-effects before Collapse.
+-    let initial = {
+-        use rusteron::field::SuperpositionFactory;
+-        let t0_branch = cow.spawn(ws, "step-0-initial")?;
+-        evaluate_tension_isolated(t0_branch.path(), &cfg.invariant, timeout, &cfg.tension)?
+-            .into_snapshot()
+-    };
++    // Hermetic T_0: initial tension measurement runs inside a disposable CoW clone.
++    let initial = evaluate_in_probe(ws, &cfg.invariant, timeout, &cfg.tension)?.into_snapshot();
+     if initial.energy == 0 && cli_intent.is_some() {
+         validate_collapse_mode(mode, false)?;
+     }
+ 
++    let initial_energy = initial.energy;
++    let initial_failing = sorted_failing_from_snapshot(&initial);
++    let inv_before = invariant_pairs(&cfg.invariant);
++    let collapse_ctx = RelaxCollapseCtx {
++        ws,
++        cfg: &cfg,
++        base_hash: &base_hash,
++        invariants_before: &inv_before,
++        energy_before: initial_energy,
++        failing_before: &initial_failing,
++        mode,
++    };
++
+     let params = FieldParams {
+         max_steps: cfg.field.max_steps,
+         parallel,
+         intents: cfg.intent.iter().map(|i| i.description.clone()).collect(),
+         cli_intent,
+         tunneling: cfg.field.tunneling,
++        protect: cfg.field.protect.clone(),
+     };
+ 
+     let outcome = run_relaxation_with_initial(
+@@ -337,59 +557,47 @@ fn run_relax_cmd(
+             );
+             print!("{}", render_unified_diff(&diff));
+ 
+-            match mode {
+-                CollapseMode::Never => Ok(ExitCode::from(0)),
+-                CollapseMode::Auto => {
+-                    apply_diff_atomic(ws, &diff, &base_hash, merkle_hash)?;
+-                    println!("COLLAPSED into {}", ws.display());
+-                    Ok(ExitCode::from(0))
+-                }
++            let should_commit = match mode {
++                CollapseMode::Auto => true,
+                 CollapseMode::Ask => {
+-                    if confirm_collapse()? {
+-                        apply_diff_atomic(ws, &diff, &base_hash, merkle_hash)?;
+-                        println!("COLLAPSED into {}", ws.display());
+-                        Ok(ExitCode::from(0))
++                    if confirm_prompt("Collapse delta into workspace? [y/N]")? {
++                        true
+                     } else {
+                         println!("DECLINED (workspace untouched)");
+-                        Ok(ExitCode::from(1))
++                        return Ok(ExitCode::from(1));
+                     }
+                 }
++                CollapseMode::Never => false,
++            };
++            if should_commit {
++                commit_relax_proposal(&collapse_ctx, final_energy, &[], &diff)?;
++                println!("COLLAPSED into {}", ws.display());
+             }
++            Ok(ExitCode::from(0))
+         }
+         RelaxOutcome::Stalled {
+             initial_energy,
+             best_energy,
+             steps,
+             diff,
++            best_failing,
+         } => {
+             println!("STALLED: T: {initial_energy} -> {best_energy} after {steps} step(s)");
+             if let Some(d) = diff
+                 && best_energy < initial_energy
+             {
+                 print!("{}", render_unified_diff(&d));
+-                match mode {
+-                    CollapseMode::Auto => {
+-                        apply_diff_atomic(ws, &d, &base_hash, merkle_hash)?;
+-                        println!("PARTIAL COLLAPSE applied (tension still {best_energy})");
+-                    }
+-                    CollapseMode::Ask => {
+-                        if confirm_collapse()? {
+-                            apply_diff_atomic(ws, &d, &base_hash, merkle_hash)?;
+-                            println!("PARTIAL COLLAPSE applied (tension still {best_energy})");
+-                        }
+-                    }
+-                    CollapseMode::Never => {}
++                let should_commit = match mode {
++                    CollapseMode::Auto => true,
++                    CollapseMode::Ask => confirm_prompt("Collapse delta into workspace? [y/N]")?,
++                    CollapseMode::Never => false,
++                };
++                if should_commit {
++                    commit_relax_proposal(&collapse_ctx, best_energy, &best_failing, &d)?;
++                    println!("PARTIAL COLLAPSE applied (tension still {best_energy})");
+                 }
+             }
+             Ok(ExitCode::from(1))
+         }
+     }
+ }
+-
+-fn confirm_collapse() -> Result<bool> {
+-    print!("Collapse delta into workspace? [y/N] ");
+-    io::stdout().flush()?;
+-    let mut line = String::new();
+-    io::stdin().read_line(&mut line)?;
+-    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+-}
+diff --git a/src/gate.rs b/src/gate.rs
+new file mode 100644
+index 0000000..297b5ef
+--- /dev/null
++++ b/src/gate.rs
+@@ -0,0 +1,1324 @@
++use crate::collapse::{
++    CollapseMode, FileChange, WorkspaceDiff, apply_diff_atomic_checked, compute_diff,
++    ensure_no_symlink_in_path, render_unified_diff, validate_collapse_mode, validate_diff,
++};
++use crate::config::{CONFIG_FILE_NAME, RusteronConfig};
++use crate::cow::{SuperpositionGuard, create_superposition, next_run_id};
++use crate::lattice::{LatticeError, LatticeStore, StateNode, is_valid_hash_64};
++use crate::session::{
++    load_verified_under_lock, lock_existing_session, remove_locked, resolve_session_dir,
++};
++use crate::tension::{
++    InvariantSpec, TensionIsolation, TensionReport, evaluate_tension_isolated,
++};
++use crate::world::{law_hash, list_tracked_files, merkle_hash, read_regular_file_strict};
++use anyhow::{Result, bail};
++use std::collections::HashSet;
++use std::fs;
++use std::io::{self, ErrorKind, Write};
++use std::path::{Path, PathBuf};
++use std::process::ExitCode;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++pub struct TransitionProposal<'a> {
++    pub workspace: &'a Path,
++    pub base_hash: &'a str,
++    pub law_before: &'a str,
++    pub law_after: &'a str,
++    pub allow_amend_law: bool,
++    pub protect_before: &'a [PathBuf],
++    pub invariants_before: &'a [(String, String)],
++    pub energy_before: u64,
++    pub energy_after: u64,
++    pub failing_before: &'a [(String, String)],
++    pub failing_after: &'a [(String, String)],
++    pub delta: &'a WorkspaceDiff,
++    pub mode: CollapseMode,
++}
++
++/// Evaluates `invariants` inside a disposable CoW clone of `ws` (which skips .rusteron),
++/// guaranteeing zero live-workspace or .rusteron invariant execution.
++pub fn evaluate_in_probe(
++    ws: &Path,
++    invariants: &[InvariantSpec],
++    timeout: Duration,
++    isolation: &TensionIsolation,
++) -> Result<TensionReport> {
++    let ws_hash = merkle_hash(ws)?;
++    let run_id = next_run_id();
++    let probe = create_superposition(ws, &ws_hash, &run_id, "probe")?;
++    let report = evaluate_tension_isolated(probe.path(), invariants, timeout, isolation)?;
++    drop(probe);
++    Ok(report)
++}
++
++/// Returns `true` if any invariant shared with the prior state regressed from PASS to FAIL.
++pub fn has_shared_regression(
++    invariants_before: &[(String, String)],
++    failing_before: &[(String, String)],
++    failing_after: &[(String, String)],
++) -> bool {
++    failing_after
++        .iter()
++        .any(|f| invariants_before.contains(f) && !failing_before.contains(f))
++}
++
++pub fn confirm_prompt(prompt: &str) -> Result<bool> {
++    print!("{prompt} ");
++    io::stdout().flush()?;
++    let mut line = String::new();
++    io::stdin().read_line(&mut line)?;
++    Ok(matches!(
++        line.trim().to_ascii_lowercase().as_str(),
++        "y" | "yes"
++    ))
++}
++
++fn is_config_path(path: &Path) -> bool {
++    path.to_str()
++        .is_some_and(|s| s.eq_ignore_ascii_case(CONFIG_FILE_NAME))
++}
++
++pub fn sorted_failing_from_report(report: &TensionReport) -> Vec<(String, String)> {
++    let mut out: Vec<(String, String)> = report
++        .results
++        .iter()
++        .filter(|r| !r.passed)
++        .map(|r| (r.name.clone(), r.run.clone()))
++        .collect();
++    out.sort();
++    out
++}
++
++pub fn invariant_pairs(invariants: &[InvariantSpec]) -> Vec<(String, String)> {
++    invariants
++        .iter()
++        .map(|i| (i.name.clone(), i.run.clone()))
++        .collect()
++}
++
++fn validate_transition_acceptance(
++    delta: &WorkspaceDiff,
++    invariants_before: &[(String, String)],
++    failing_before: &[(String, String)],
++    failing_after: &[(String, String)],
++    energy_before: u64,
++    energy_after: u64,
++    law_changed: bool,
++) -> std::result::Result<(), String> {
++    if delta.is_empty() {
++        return Err("empty diff".to_string());
++    }
++    if has_shared_regression(invariants_before, failing_before, failing_after) {
++        return Err("shared-invariant regression detected".to_string());
++    }
++    let energy_ok = energy_after < energy_before
++        || (energy_before == 0 && energy_after == 0)
++        || law_changed;
++    if !energy_ok {
++        return Err(format!(
++            "tension did not decrease ({energy_before} -> {energy_after})"
++        ));
++    }
++    Ok(())
++}
++
++fn rollback_workspace(
++    ws: &Path,
++    diff: &WorkspaceDiff,
++    expected_hash: Option<&str>,
++    allow_law_files: bool,
++    protect: &[PathBuf],
++) -> Result<()> {
++    match expected_hash {
++        Some(hash) => {
++            apply_diff_atomic_checked(ws, diff, hash, allow_law_files, protect, merkle_hash)
++        }
++        None => apply_diff_atomic_checked(ws, diff, "", allow_law_files, protect, |_| {
++            Ok(String::new())
++        }),
++    }
++}
++
++fn rollback_commit_failure(
++    store: &LatticeStore,
++    proposal: &TransitionProposal<'_>,
++    node_id: Option<&str>,
++    world_after: Option<&str>,
++    stage: &str,
++    err: anyhow::Error,
++) -> anyhow::Error {
++    if let Some(id) = node_id {
++        let _ = store.remove_object(id);
++    }
++    let inv = proposal.delta.invert();
++    if let Err(rb_err) = rollback_workspace(
++        proposal.workspace,
++        &inv,
++        world_after,
++        proposal.allow_amend_law,
++        proposal.protect_before,
++    ) {
++        return anyhow::anyhow!("{stage} failed: {err:#}; rollback failed: {rb_err:#}");
++    }
++    err
++}
++
++/// Atomically applies `proposal.delta` to `proposal.workspace` and seals + records a `StateNode`.
++/// Must be called AFTER any interactive stdin prompt so .rusteron/LOCK is never held on stdin.
++pub fn commit_transition(proposal: &TransitionProposal<'_>) -> Result<StateNode> {
++    let law_changed = proposal.law_before != proposal.law_after;
++
++    if proposal.mode == CollapseMode::Never {
++        bail!("commit_transition called with CollapseMode::Never");
++    }
++    if law_changed && !proposal.allow_amend_law {
++        bail!("invariant law changed without allow_amend_law");
++    }
++    if proposal.mode == CollapseMode::Auto && (law_changed || proposal.allow_amend_law) {
++        bail!("--collapse=auto is forbidden when amending invariant law");
++    }
++    if !is_valid_hash_64(proposal.base_hash)
++        || !is_valid_hash_64(proposal.law_before)
++        || !is_valid_hash_64(proposal.law_after)
++    {
++        bail!("invalid 64-hex hash in transition proposal");
++    }
++    if let Err(reason) = validate_transition_acceptance(
++        proposal.delta,
++        proposal.invariants_before,
++        proposal.failing_before,
++        proposal.failing_after,
++        proposal.energy_before,
++        proposal.energy_after,
++        law_changed,
++    ) {
++        bail!("refusing transition: {reason}");
++    }
++    validate_collapse_mode(
++        proposal.mode,
++        proposal.energy_after < proposal.energy_before && !law_changed,
++    )?;
++    validate_diff(
++        proposal.delta,
++        proposal.allow_amend_law,
++        proposal.protect_before,
++    )?;
++
++    let mut failing_before = proposal.failing_before.to_vec();
++    failing_before.sort();
++    let mut failing_after = proposal.failing_after.to_vec();
++    failing_after.sort();
++
++    let store = LatticeStore::open(proposal.workspace)?;
++    let _lock = store.lock_exclusive()?;
++
++    let live_hash = merkle_hash(proposal.workspace)?;
++    if live_hash != proposal.base_hash {
++        bail!(
++            "workspace changed concurrently (expected {}, found {live_hash})",
++            proposal.base_hash
++        );
++    }
++
++    let parent = match store.head()? {
++        Some(hid) => {
++            let head_node = store.load(&hid).map_err(|e| anyhow::anyhow!(e))?;
++            if head_node.world_after == proposal.base_hash {
++                Some(hid)
++            } else {
++                None
++            }
++        }
++        None => None,
++    };
++
++    apply_diff_atomic_checked(
++        proposal.workspace,
++        proposal.delta,
++        proposal.base_hash,
++        proposal.allow_amend_law,
++        proposal.protect_before,
++        merkle_hash,
++    )?;
++
++    let world_after = match merkle_hash(proposal.workspace) {
++        Ok(h) => h,
++        Err(e) => {
++            return Err(rollback_commit_failure(
++                &store,
++                proposal,
++                None,
++                None,
++                "computing world_after",
++                e,
++            ));
++        }
++    };
++
++    let timestamp_ms = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis();
++
++    let node = StateNode {
++        schema_version: 1,
++        id: String::new(),
++        parent,
++        world_before: proposal.base_hash.to_string(),
++        world_after: world_after.clone(),
++        law_before: proposal.law_before.to_string(),
++        law_after: proposal.law_after.to_string(),
++        energy_before: proposal.energy_before,
++        energy_after: proposal.energy_after,
++        failing_before,
++        failing_after,
++        delta: proposal.delta.clone(),
++        timestamp_ms,
++    }
++    .seal();
++
++    if let Err(e) = store.write_object(&node) {
++        return Err(rollback_commit_failure(
++            &store,
++            proposal,
++            Some(&node.id),
++            Some(&world_after),
++            "writing state object",
++            e,
++        ));
++    }
++
++    if let Err(e) = store.set_head(Some(&node.id)) {
++        return Err(rollback_commit_failure(
++            &store,
++            proposal,
++            Some(&node.id),
++            Some(&world_after),
++            "updating HEAD",
++            e,
++        ));
++    }
++
++    Ok(node)
++}
++
++pub fn crystallize_session(
++    ws: &Path,
++    id: &str,
++    collapse_override: Option<CollapseMode>,
++    amend_law: bool,
++) -> Result<ExitCode> {
++    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
++    let session_lock = lock_existing_session(&session_dir)?;
++    let (manifest, work_dir) =
++        load_verified_under_lock(&canonical_ws, id, &session_dir, &session_lock)?;
++    let cfg_before = RusteronConfig::load(ws)?;
++
++    let base_hash = merkle_hash(ws)?;
++    if base_hash != manifest.base_hash {
++        bail!(
++            "dirty workspace: workspace changed since session {id} was opened (expected {}, found {base_hash})",
++            manifest.base_hash
++        );
++    }
++
++    let delta = compute_diff(ws, &work_dir, list_tracked_files)?;
++    if delta.is_empty() {
++        println!("GATE REJECTED: no tracked changes in session {id}");
++        return Ok(ExitCode::from(1));
++    }
++
++    if delta
++        .changes
++        .iter()
++        .any(|c| matches!(c, FileChange::Deleted { path, .. } if is_config_path(path)))
++    {
++        bail!("refusing to delete {CONFIG_FILE_NAME}");
++    }
++
++    validate_diff(&delta, true, &[])?;
++
++    // Strict W ⊕ Δ reconstruction BEFORE loading cfg_after or computing law_after.
++    let probe_run_id = next_run_id();
++    let probe_after = create_superposition(ws, &base_hash, &probe_run_id, "probe-after")?;
++    apply_diff_atomic_checked(
++        probe_after.path(),
++        &delta,
++        &base_hash,
++        true,
++        &[],
++        merkle_hash,
++    )?;
++
++    let cfg_after = RusteronConfig::load(probe_after.path())?;
++    let law_before = law_hash(ws, &cfg_before.field.protect)?;
++    let law_after = law_hash(probe_after.path(), &cfg_after.field.protect)?;
++    let law_changed = law_before != law_after;
++
++    if (law_changed || validate_diff(&delta, false, &cfg_before.field.protect).is_err())
++        && !amend_law
++    {
++        println!(
++            "GATE REJECTED: invariant law or protected paths changed (pass --amend-law to amend)"
++        );
++        return Ok(ExitCode::from(1));
++    }
++
++    let mode = collapse_override.unwrap_or(cfg_before.field.collapse);
++    if mode == CollapseMode::Auto && (law_changed || amend_law) {
++        bail!("--collapse=auto is forbidden when amending invariant law or passing --amend-law");
++    }
++
++    let toml_changes: Vec<FileChange> = delta
++        .changes
++        .iter()
++        .filter(|c| {
++            matches!(
++                c,
++                FileChange::Added { path, .. } | FileChange::Modified { path, .. }
++                if is_config_path(path)
++            )
++        })
++        .cloned()
++        .collect();
++    if !toml_changes.is_empty() {
++        if mode == CollapseMode::Never {
++            bail!(
++                "refusing --collapse=never when {CONFIG_FILE_NAME} was modified (pre-confirmation required before executing invariants)"
++            );
++        }
++        let toml_diff = WorkspaceDiff {
++            changes: toml_changes,
++            changed_lines: delta.changed_lines,
++        };
++        println!("LAW AMENDMENT DIFF ({CONFIG_FILE_NAME}):");
++        print!("{}", render_unified_diff(&toml_diff));
++        if !confirm_prompt("Execute invariants under modified rusteron.toml? [y/N]")? {
++            println!("DECLINED (workspace untouched)");
++            return Ok(ExitCode::from(1));
++        }
++    }
++
++    let timeout_before = Duration::from_secs(cfg_before.oracle.timeout_secs.max(1));
++    let t_before =
++        evaluate_in_probe(ws, &cfg_before.invariant, timeout_before, &cfg_before.tension)?;
++
++    let timeout_after = Duration::from_secs(cfg_after.oracle.timeout_secs.max(1));
++    let iso_after = cfg_before.tension.join(&cfg_after.tension);
++    let t_after = evaluate_tension_isolated(
++        probe_after.path(),
++        &cfg_after.invariant,
++        timeout_after,
++        &iso_after,
++    )?;
++    drop(probe_after);
++
++    let inv_before = invariant_pairs(&cfg_before.invariant);
++    let failing_before = sorted_failing_from_report(&t_before);
++    let failing_after = sorted_failing_from_report(&t_after);
++
++    if let Err(reason) = validate_transition_acceptance(
++        &delta,
++        &inv_before,
++        &failing_before,
++        &failing_after,
++        t_before.energy,
++        t_after.energy,
++        law_changed,
++    ) {
++        println!("GATE REJECTED: {reason}");
++        return Ok(ExitCode::from(1));
++    }
++
++    validate_collapse_mode(mode, t_after.energy < t_before.energy && !law_changed)?;
++
++    println!(
++        "CRYSTALLIZE: T: {} -> {} ({} file(s), {} changed line(s))",
++        t_before.energy,
++        t_after.energy,
++        delta.changes.len(),
++        delta.changed_lines
++    );
++    print!("{}", render_unified_diff(&delta));
++
++    match mode {
++        CollapseMode::Never => {
++            println!("DRY-RUN (session {id} kept open; workspace untouched)");
++            return Ok(ExitCode::from(0));
++        }
++        CollapseMode::Ask => {
++            if !confirm_prompt("Collapse delta into workspace? [y/N]")? {
++                println!("DECLINED (workspace untouched)");
++                return Ok(ExitCode::from(1));
++            }
++        }
++        CollapseMode::Auto => {}
++    }
++
++    let proposal = TransitionProposal {
++        workspace: ws,
++        base_hash: &base_hash,
++        law_before: &law_before,
++        law_after: &law_after,
++        allow_amend_law: amend_law,
++        protect_before: &cfg_before.field.protect,
++        invariants_before: &inv_before,
++        energy_before: t_before.energy,
++        energy_after: t_after.energy,
++        failing_before: &failing_before,
++        failing_after: &failing_after,
++        delta: &delta,
++        mode,
++    };
++    let node = commit_transition(&proposal)?;
++    remove_locked(&session_dir, session_lock)?;
++    println!("COLLAPSED {} into {}", &node.id[..12], ws.display());
++    Ok(ExitCode::from(0))
++}
++
++fn load_optional_config(dir: &Path) -> Result<Option<RusteronConfig>> {
++    let toml_path = dir.join(CONFIG_FILE_NAME);
++    match fs::symlink_metadata(&toml_path) {
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
++        Err(e) => Err(e.into()),
++        Ok(m) => {
++            if !m.is_file() {
++                bail!("{CONFIG_FILE_NAME} is not a regular file");
++            }
++            Ok(Some(RusteronConfig::load(dir)?))
++        }
++    }
++}
++
++struct VerifiedHead {
++    store: LatticeStore,
++    head_node: StateNode,
++    target_hash: String,
++}
++
++fn map_lattice_err<T>(
++    res: std::result::Result<T, LatticeError>,
++) -> Result<std::result::Result<T, ExitCode>> {
++    match res {
++        Ok(v) => Ok(Ok(v)),
++        Err(LatticeError::Tampered(msg)) => {
++            println!("TAMPERED: {msg}");
++            Ok(Err(ExitCode::from(1)))
++        }
++        Err(e) => Err(anyhow::anyhow!(e)),
++    }
++}
++
++fn open_verified_head(
++    ws: &Path,
++    target_id: Option<&str>,
++) -> Result<std::result::Result<VerifiedHead, ExitCode>> {
++    let store = match map_lattice_err(LatticeStore::open_existing(ws))? {
++        Ok(Some(s)) => s,
++        Ok(None) => bail!("no lattice history found in {}", ws.display()),
++        Err(code) => return Ok(Err(code)),
++    };
++
++    let head_id = match map_lattice_err(store.head())? {
++        Ok(Some(h)) => h,
++        Ok(None) => bail!("no HEAD commit in lattice history"),
++        Err(code) => return Ok(Err(code)),
++    };
++
++    let head_node = match map_lattice_err(store.load(&head_id))? {
++        Ok(n) => n,
++        Err(code) => return Ok(Err(code)),
++    };
++
++    let target_hash = match target_id {
++        Some(raw) if raw == head_id => head_id,
++        Some(raw) => match map_lattice_err(store.load(raw))? {
++            Ok(n) => n.id,
++            Err(code) => return Ok(Err(code)),
++        },
++        None => head_id,
++    };
++
++    let live_hash = merkle_hash(ws)?;
++    if live_hash != head_node.world_after {
++        bail!(
++            "dirty workspace: expected HEAD world {}, found {live_hash}",
++            head_node.world_after
++        );
++    }
++
++    Ok(Ok(VerifiedHead {
++        store,
++        head_node,
++        target_hash,
++    }))
++}
++
++fn verify_revert_post_image(
++    ws: &Path,
++    node: &StateNode,
++    law_changed: bool,
++) -> Result<std::result::Result<Vec<PathBuf>, String>> {
++    let protect_after = match load_optional_config(ws) {
++        Ok(opt) => opt.map(|c| c.field.protect).unwrap_or_default(),
++        Err(e) => return Ok(Err(format!("invalid {CONFIG_FILE_NAME}: {e:#}"))),
++    };
++
++    if let Err(e) = validate_diff(&node.delta, law_changed, &protect_after) {
++        return Ok(Err(format!(
++            "HEAD delta violates current law/protect policy: {e:#}"
++        )));
++    }
++
++    let tracked = list_tracked_files(ws)?;
++    for change in &node.delta.changes {
++        match change {
++            FileChange::Added { path, bytes, mode }
++            | FileChange::Modified {
++                path,
++                new_bytes: bytes,
++                new_mode: mode,
++                ..
++            } => {
++                if !tracked.contains(path) {
++                    return Ok(Err(format!(
++                        "post-image path {} is not tracked in workspace",
++                        path.display()
++                    )));
++                }
++                let (meta, disk_bytes) = match read_regular_file_strict(&ws.join(path)) {
++                    Ok(v) => v,
++                    Err(e) => {
++                        return Ok(Err(format!(
++                            "post-image {} is unreadable or non-regular: {e:#}",
++                            path.display()
++                        )));
++                    }
++                };
++                if &disk_bytes != bytes {
++                    return Ok(Err(format!(
++                        "post-image byte mismatch at {}",
++                        path.display()
++                    )));
++                }
++                #[cfg(unix)]
++                {
++                    use std::os::unix::fs::PermissionsExt;
++                    let disk_mode = meta.permissions().mode() & 0o777;
++                    if mode.is_some_and(|m| (m & 0o777) != disk_mode) {
++                        return Ok(Err(format!(
++                            "post-image permission mismatch at {}",
++                            path.display()
++                        )));
++                    }
++                }
++                #[cfg(not(unix))]
++                let _ = (meta, mode);
++            }
++            FileChange::Deleted { path, .. } => {
++                if let Err(e) = ensure_no_symlink_in_path(ws, path) {
++                    return Ok(Err(format!(
++                        "symlink in deleted path {}: {e:#}",
++                        path.display()
++                    )));
++                }
++                if tracked.contains(path) {
++                    return Ok(Err(format!(
++                        "deleted path {} is still tracked in workspace",
++                        path.display()
++                    )));
++                }
++                match fs::symlink_metadata(ws.join(path)) {
++                    Err(e)
++                        if matches!(
++                            e.kind(),
++                            ErrorKind::NotFound | ErrorKind::NotADirectory
++                        ) => {}
++                    Ok(m) if m.is_dir() => {}
++                    Ok(_) => {
++                        return Ok(Err(format!(
++                            "deleted path {} exists on disk as non-directory",
++                            path.display()
++                        )));
++                    }
++                    Err(e) => return Err(e.into()),
++                }
++            }
++        }
++    }
++
++    Ok(Ok(protect_after))
++}
++
++pub fn revert_head(
++    ws: &Path,
++    target_id: Option<&str>,
++    amend_law: bool,
++    collapse: CollapseMode,
++) -> Result<ExitCode> {
++    if collapse == CollapseMode::Auto {
++        bail!("--collapse=auto is forbidden for revert (use --collapse=ask or --collapse=never)");
++    }
++
++    let vh = match open_verified_head(ws, target_id)? {
++        Ok(v) => v,
++        Err(code) => return Ok(code),
++    };
++    if vh.target_hash != vh.head_node.id {
++        bail!(
++            "can only revert current HEAD {} (requested {})",
++            &vh.head_node.id[..12],
++            &vh.target_hash[..12]
++        );
++    }
++    let (store, node) = (vh.store, vh.head_node);
++
++    let law_changed = node.law_before != node.law_after;
++    if law_changed && !amend_law {
++        println!(
++            "GATE REJECTED: HEAD {} amended invariant law (pass --amend-law to revert)",
++            &node.id[..12]
++        );
++        return Ok(ExitCode::from(1));
++    }
++
++    match verify_revert_post_image(ws, &node, law_changed)? {
++        Ok(_) => {}
++        Err(msg) => {
++            println!("TAMPERED: {msg}");
++            return Ok(ExitCode::from(1));
++        }
++    }
++
++    let inv = node.delta.invert();
++    print!("{}", render_unified_diff(&inv));
++
++    match collapse {
++        CollapseMode::Never => {
++            println!("DRY-RUN (revert not applied; workspace untouched)");
++            return Ok(ExitCode::from(0));
++        }
++        CollapseMode::Ask => {
++            if !confirm_prompt("Revert HEAD transition in workspace? [y/N]")? {
++                println!("DECLINED (workspace untouched)");
++                return Ok(ExitCode::from(1));
++            }
++        }
++        CollapseMode::Auto => unreachable!("checked above"),
++    }
++
++    let _lock = store.lock_exclusive()?;
++    match map_lattice_err(store.head())? {
++        Ok(Some(cur_head)) if cur_head == node.id => {}
++        Ok(cur) => bail!("HEAD changed concurrently during revert prompt (now {cur:?})"),
++        Err(code) => return Ok(code),
++    }
++
++    let live_after_prompt = merkle_hash(ws)?;
++    if live_after_prompt != node.world_after {
++        bail!(
++            "workspace changed concurrently during revert prompt (expected {}, found {live_after_prompt})",
++            node.world_after
++        );
++    }
++
++    let protect_after = match verify_revert_post_image(ws, &node, law_changed)? {
++        Ok(p) => p,
++        Err(msg) => {
++            println!("TAMPERED: {msg}");
++            return Ok(ExitCode::from(1));
++        }
++    };
++
++    apply_diff_atomic_checked(
++        ws,
++        &inv,
++        &node.world_after,
++        law_changed,
++        &protect_after,
++        merkle_hash,
++    )?;
++
++    if let Err(e) = store.set_head(node.parent.as_deref()) {
++        if let Err(rb_err) = rollback_workspace(
++            ws,
++            &node.delta,
++            Some(&node.world_before),
++            law_changed,
++            &protect_after,
++        ) {
++            bail!("updating HEAD during revert failed: {e:#}; rollback failed: {rb_err:#}");
++        }
++        return Err(e);
++    }
++
++    println!(
++        "REVERTED {} (HEAD -> {})",
++        &node.id[..12],
++        node.parent
++            .as_deref()
++            .map(|p| &p[..12])
++            .unwrap_or("(none)")
++    );
++    Ok(ExitCode::from(0))
++}
++
++fn verify_chain_step(
++    cur_tree: &SuperpositionGuard,
++    cur_node: &StateNode,
++    run_id: &str,
++    step_idx: usize,
++) -> Result<SuperpositionGuard> {
++    let cur_world = merkle_hash(cur_tree.path())?;
++    if cur_world != cur_node.world_after {
++        bail!(
++            "world_after mismatch: expected {}, got {cur_world}",
++            cur_node.world_after
++        );
++    }
++
++    let step_label = format!("step-{step_idx}-after");
++    let step_after = create_superposition(
++        cur_tree.path(),
++        &cur_node.world_after,
++        run_id,
++        &step_label,
++    )?;
++
++    let cur_after_protect = load_optional_config(cur_tree.path())?
++        .map(|c| c.field.protect)
++        .unwrap_or_default();
++    let computed_law_after = law_hash(step_after.path(), &cur_after_protect)?;
++    if computed_law_after != cur_node.law_after {
++        bail!(
++            "law_after mismatch: expected {}, got {computed_law_after}",
++            cur_node.law_after
++        );
++    }
++
++    let law_changed = cur_node.law_before != cur_node.law_after;
++    let inv = cur_node.delta.invert();
++    apply_diff_atomic_checked(
++        cur_tree.path(),
++        &inv,
++        &cur_node.world_after,
++        law_changed,
++        &cur_after_protect,
++        merkle_hash,
++    )?;
++
++    let cur_before_protect = load_optional_config(cur_tree.path())?
++        .map(|c| c.field.protect)
++        .unwrap_or_default();
++    let computed_world_before = merkle_hash(cur_tree.path())?;
++    if computed_world_before != cur_node.world_before {
++        bail!(
++            "world_before mismatch: expected {}, got {computed_world_before}",
++            cur_node.world_before
++        );
++    }
++
++    let computed_law_before = law_hash(cur_tree.path(), &cur_before_protect)?;
++    if computed_law_before != cur_node.law_before {
++        bail!(
++            "law_before mismatch: expected {}, got {computed_law_before}",
++            cur_node.law_before
++        );
++    }
++
++    validate_diff(&cur_node.delta, law_changed, &cur_before_protect)?;
++
++    let forward_diff = compute_diff(cur_tree.path(), step_after.path(), list_tracked_files)?;
++    if forward_diff.changes != cur_node.delta.changes {
++        bail!("forward unitarity diff mismatch");
++    }
++
++    Ok(step_after)
++}
++
++pub fn verify_node(
++    ws: &Path,
++    target_id: Option<&str>,
++    allow_unsafe_replay: bool,
++) -> Result<ExitCode> {
++    let vh = match open_verified_head(ws, target_id)? {
++        Ok(v) => v,
++        Err(code) => return Ok(code),
++    };
++    let (store, head_node, target_hash) = (vh.store, vh.head_node, vh.target_hash);
++
++    let active_cfg = match RusteronConfig::load(ws) {
++        Ok(c) => c,
++        Err(e) => {
++            println!("TAMPERED: invalid or missing HEAD {CONFIG_FILE_NAME}: {e:#}");
++            return Ok(ExitCode::from(1));
++        }
++    };
++
++    let run_id = next_run_id();
++    let cur_tree = create_superposition(ws, &head_node.world_after, &run_id, "walk")?;
++    let mut cur_node = head_node;
++    let mut visited = HashSet::new();
++    let mut expected_world_after: Option<String> = None;
++    let mut step_idx = 0usize;
++
++    let (target, w_before_guard, w_after_guard) = loop {
++        if !visited.insert(cur_node.id.clone()) {
++            println!("TAMPERED: cycle detected at {}", &cur_node.id[..12]);
++            return Ok(ExitCode::from(1));
++        }
++        if expected_world_after
++            .as_deref()
++            .is_some_and(|exp| exp != cur_node.world_after)
++        {
++            println!(
++                "TAMPERED: chain continuity mismatch at {}",
++                &cur_node.id[..12]
++            );
++            return Ok(ExitCode::from(1));
++        }
++
++        step_idx += 1;
++        let step_after = match verify_chain_step(&cur_tree, &cur_node, &run_id, step_idx) {
++            Ok(guard) => guard,
++            Err(e) => {
++                println!(
++                    "TAMPERED: step verification failed at {}: {e:#}",
++                    &cur_node.id[..12]
++                );
++                return Ok(ExitCode::from(1));
++            }
++        };
++
++        expected_world_after = Some(cur_node.world_before.clone());
++        if cur_node.id == target_hash {
++            break (cur_node, cur_tree, step_after);
++        }
++        drop(step_after);
++
++        let Some(parent_id) = cur_node.parent.as_deref() else {
++            bail!("target node {target_hash} is unreachable from HEAD");
++        };
++        cur_node = match store.load(parent_id) {
++            Ok(n) => n,
++            Err(LatticeError::Tampered(msg)) => {
++                println!("TAMPERED: parent {parent_id}: {msg}");
++                return Ok(ExitCode::from(1));
++            }
++            Err(LatticeError::NotFound(msg)) => {
++                println!("TAMPERED: missing parent {parent_id}: {msg}");
++                return Ok(ExitCode::from(1));
++            }
++            Err(e) => return Err(anyhow::anyhow!(e)),
++        };
++    };
++
++    let cfg_after = match RusteronConfig::load(w_after_guard.path()) {
++        Ok(c) => c,
++        Err(e) => {
++            println!("TAMPERED: target post-state {CONFIG_FILE_NAME} invalid/missing: {e:#}");
++            return Ok(ExitCode::from(1));
++        }
++    };
++    let cfg_before = match load_optional_config(w_before_guard.path()) {
++        Ok(c) => c,
++        Err(e) => {
++            println!("TAMPERED: pre-state {CONFIG_FILE_NAME} invalid: {e:#}");
++            return Ok(ExitCode::from(1));
++        }
++    };
++
++    let inv_before = cfg_before
++        .as_ref()
++        .map(|c| invariant_pairs(&c.invariant))
++        .unwrap_or_default();
++
++    let law_changed = target.law_before != target.law_after;
++    if let Err(reason) = validate_transition_acceptance(
++        &target.delta,
++        &inv_before,
++        &target.failing_before,
++        &target.failing_after,
++        target.energy_before,
++        target.energy_after,
++        law_changed,
++    ) {
++        println!(
++            "TAMPERED: receipt {} violates transition gate predicate: {reason}",
++            &target.id[..12]
++        );
++        return Ok(ExitCode::from(1));
++    }
++
++    let iso_after = active_cfg.tension.join(&cfg_after.tension);
++    let iso_before = cfg_before
++        .as_ref()
++        .map(|cb| active_cfg.tension.join(&cb.tension));
++
++    if !allow_unsafe_replay {
++        let after_safe = iso_after.offline && iso_after.sandbox;
++        let before_safe = iso_before.as_ref().is_none_or(|ib| ib.offline && ib.sandbox);
++        if !after_safe || !before_safe {
++            bail!(
++                "refusing unsandboxed replay without --allow-unsafe-replay (requires [tension] offline = true and sandbox = true)"
++            );
++        }
++    }
++
++    let (replayed_before_energy, replayed_before_failing) = match (&cfg_before, &iso_before) {
++        (Some(cb), Some(ib)) => {
++            let replay_before = create_superposition(
++                w_before_guard.path(),
++                &target.world_before,
++                &run_id,
++                "replay-before",
++            )?;
++            let timeout = Duration::from_secs(cb.oracle.timeout_secs.max(1));
++            let report =
++                evaluate_tension_isolated(replay_before.path(), &cb.invariant, timeout, ib)?;
++            drop(replay_before);
++            (report.energy, sorted_failing_from_report(&report))
++        }
++        _ => (0, Vec::new()),
++    };
++
++    let replay_after = create_superposition(
++        w_after_guard.path(),
++        &target.world_after,
++        &run_id,
++        "replay-after",
++    )?;
++    let timeout_after = Duration::from_secs(cfg_after.oracle.timeout_secs.max(1));
++    let report_after = evaluate_tension_isolated(
++        replay_after.path(),
++        &cfg_after.invariant,
++        timeout_after,
++        &iso_after,
++    )?;
++    drop(replay_after);
++    let replayed_after_failing = sorted_failing_from_report(&report_after);
++
++    drop(w_after_guard);
++    drop(w_before_guard);
++
++    if replayed_before_energy != target.energy_before
++        || report_after.energy != target.energy_after
++        || replayed_before_failing != target.failing_before
++        || replayed_after_failing != target.failing_after
++    {
++        println!(
++            "TAMPERED: tension replay mismatch for {} (receipt: {}->{}, replayed: {}->{})",
++            &target.id[..12],
++            target.energy_before,
++            target.energy_after,
++            replayed_before_energy,
++            report_after.energy
++        );
++        return Ok(ExitCode::from(1));
++    }
++
++    println!(
++        "VERIFIED {} (T: {} -> {}, law: {})",
++        &target.id[..12],
++        target.energy_before,
++        target.energy_after,
++        if law_changed { "amended" } else { "same" }
++    );
++    Ok(ExitCode::from(0))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tempfile::TempDir;
++
++    #[test]
++    fn test_has_shared_regression_semantics() {
++        let inv_before = vec![
++            ("sec".to_string(), "check_sec".to_string()),
++            ("lint".to_string(), "check_lint".to_string()),
++        ];
++        let fail_before = vec![("lint".to_string(), "check_lint".to_string())];
++
++        // Still failing the previously-failing invariant is NOT a regression.
++        assert!(!has_shared_regression(
++            &inv_before,
++            &fail_before,
++            &[("lint".to_string(), "check_lint".to_string())]
++        ));
++
++        // Failing a newly-added invariant (not in inv_before) is NOT a shared regression.
++        assert!(!has_shared_regression(
++            &inv_before,
++            &fail_before,
++            &[("brand_new".to_string(), "false".to_string())]
++        ));
++
++        // Previously-passing shared invariant now failing IS a regression!
++        assert!(has_shared_regression(
++            &inv_before,
++            &fail_before,
++            &[("sec".to_string(), "check_sec".to_string())]
++        ));
++    }
++
++    #[test]
++    fn test_commit_transition_guards_sort_and_epoch_reset() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++        fs::write(ws.join("a.txt"), "OLD\n").unwrap();
++        let base_hash = merkle_hash(ws).unwrap();
++        let law = law_hash(ws, &[]).unwrap();
++
++        let delta = WorkspaceDiff {
++            changes: vec![FileChange::Modified {
++                path: PathBuf::from("a.txt"),
++                old_bytes: b"OLD\n".to_vec(),
++                new_bytes: b"NEW\n".to_vec(),
++                old_mode: Some(0o644),
++                new_mode: Some(0o644),
++            }],
++            changed_lines: 2,
++        };
++
++        let inv_before = vec![
++            ("z".into(), "cmd_z".into()),
++            ("a".into(), "cmd_a".into()),
++        ];
++        let unsorted_fail_before = vec![
++            ("z".into(), "cmd_z".into()),
++            ("a".into(), "cmd_a".into()),
++        ];
++
++        // Mode Never rejected.
++        let mut p = TransitionProposal {
++            workspace: ws,
++            base_hash: &base_hash,
++            law_before: &law,
++            law_after: &law,
++            allow_amend_law: false,
++            protect_before: &[],
++            invariants_before: &inv_before,
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: &unsorted_fail_before,
++            failing_after: &[],
++            delta: &delta,
++            mode: CollapseMode::Never,
++        };
++        assert!(commit_transition(&p).is_err());
++
++        // Auto + allow_amend_law rejected.
++        p.mode = CollapseMode::Auto;
++        p.allow_amend_law = true;
++        assert!(commit_transition(&p).is_err());
++
++        // Regression rejected.
++        p.allow_amend_law = false;
++        let reg_inv = vec![("keep".into(), "true".into()), ("z".into(), "cmd_z".into())];
++        p.invariants_before = &reg_inv;
++        let reg_after = vec![("keep".into(), "true".into())];
++        p.failing_after = &reg_after;
++        assert!(commit_transition(&p).is_err());
++
++        // Valid commit sorts failing_before and records N1.
++        p.invariants_before = &inv_before;
++        p.failing_after = &[];
++        let n1 = commit_transition(&p).unwrap();
++        assert_eq!(
++            n1.failing_before,
++            vec![
++                ("a".to_string(), "cmd_a".to_string()),
++                ("z".to_string(), "cmd_z".to_string())
++            ]
++        );
++        assert!(n1.parent.is_none());
++
++        // Out-of-band edit to W resets parent to None (clean new epoch).
++        fs::write(ws.join("a.txt"), "OOB\n").unwrap();
++        let oob_hash = merkle_hash(ws).unwrap();
++        let delta2 = WorkspaceDiff {
++            changes: vec![FileChange::Modified {
++                path: PathBuf::from("a.txt"),
++                old_bytes: b"OOB\n".to_vec(),
++                new_bytes: b"FINAL\n".to_vec(),
++                old_mode: Some(0o644),
++                new_mode: Some(0o644),
++            }],
++            changed_lines: 2,
++        };
++        let p2 = TransitionProposal {
++            workspace: ws,
++            base_hash: &oob_hash,
++            law_before: &law,
++            law_after: &law,
++            allow_amend_law: false,
++            protect_before: &[],
++            invariants_before: &inv_before,
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: &unsorted_fail_before,
++            failing_after: &[],
++            delta: &delta2,
++            mode: CollapseMode::Auto,
++        };
++        let n2 = commit_transition(&p2).unwrap();
++        assert!(n2.parent.is_none());
++    }
++
++    #[test]
++    fn test_revert_and_verify_reject_resealed_forged_receipts() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path();
++        fs::write(ws.join(".gitignore"), ".env\n").unwrap();
++        fs::write(ws.join(".env"), "SECRET=keep\n").unwrap();
++        fs::create_dir_all(ws.join("tests")).unwrap();
++        fs::write(ws.join("tests/a.rs"), "fn t() {}\n").unwrap();
++        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
++        fs::write(
++            ws.join(CONFIG_FILE_NAME),
++            r#"
++[oracle]
++kind = "cmd"
++command = "true"
++
++[field]
++protect = ["tests/"]
++
++[[invariant]]
++name = "ok"
++run = "grep -qx OK val.txt"
++weight = 10
++"#,
++        )
++        .unwrap();
++
++        let store = LatticeStore::open(ws).unwrap();
++
++        // Forge re-sealed receipt attempting to clobber gitignored .env via revert!
++        let cur_world = merkle_hash(ws).unwrap();
++        let cur_law = law_hash(ws, &[PathBuf::from("tests")]).unwrap();
++        let forged_env = StateNode {
++            schema_version: 1,
++            id: String::new(),
++            parent: None,
++            world_before: "b".repeat(64),
++            world_after: cur_world.clone(),
++            law_before: cur_law.clone(),
++            law_after: cur_law.clone(),
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
++            failing_after: vec![],
++            delta: WorkspaceDiff {
++                changes: vec![FileChange::Deleted {
++                    path: PathBuf::from(".env"),
++                    bytes: b"OVERWRITE\n".to_vec(),
++                    mode: Some(0o644),
++                }],
++                changed_lines: 1,
++            },
++            timestamp_ms: 100,
++        }
++        .seal();
++        store.write_object(&forged_env).unwrap();
++        store.set_head(Some(&forged_env.id)).unwrap();
++        assert_eq!(
++            revert_head(ws, None, false, CollapseMode::Never).unwrap(),
++            ExitCode::from(1)
++        );
++        assert_eq!(fs::read_to_string(ws.join(".env")).unwrap(), "SECRET=keep\n");
++
++        // Forge re-sealed receipt touching protected file tests/a.rs with law_before == law_after.
++        let forged_prot = StateNode {
++            schema_version: 1,
++            id: String::new(),
++            parent: None,
++            world_before: "b".repeat(64),
++            world_after: cur_world.clone(),
++            law_before: cur_law.clone(),
++            law_after: cur_law.clone(),
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
++            failing_after: vec![],
++            delta: WorkspaceDiff {
++                changes: vec![FileChange::Modified {
++                    path: PathBuf::from("tests/a.rs"),
++                    old_bytes: b"fn old() {}\n".to_vec(),
++                    new_bytes: b"fn t() {}\n".to_vec(),
++                    old_mode: Some(0o644),
++                    new_mode: Some(0o644),
++                }],
++                changed_lines: 2,
++            },
++            timestamp_ms: 101,
++        }
++        .seal();
++        store.write_object(&forged_prot).unwrap();
++        store.set_head(Some(&forged_prot.id)).unwrap();
++        assert_eq!(
++            revert_head(ws, None, false, CollapseMode::Never).unwrap(),
++            ExitCode::from(1)
++        );
++        assert_eq!(verify_node(ws, None, true).unwrap(), ExitCode::from(1));
++
++        // Forge re-sealed receipt claiming energy_after = 0 when val.txt is still BAD!
++        fs::write(ws.join("val.txt"), "OLD\n").unwrap();
++        let w0 = merkle_hash(ws).unwrap();
++        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
++        let w1 = merkle_hash(ws).unwrap();
++        let forged_energy = StateNode {
++            schema_version: 1,
++            id: String::new(),
++            parent: None,
++            world_before: w0,
++            world_after: w1,
++            law_before: cur_law.clone(),
++            law_after: cur_law,
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: vec![("ok".into(), "grep -qx OK val.txt".into())],
++            failing_after: vec![],
++            delta: WorkspaceDiff {
++                changes: vec![FileChange::Modified {
++                    path: PathBuf::from("val.txt"),
++                    old_bytes: b"OLD\n".to_vec(),
++                    new_bytes: b"BAD\n".to_vec(),
++                    old_mode: Some(0o644),
++                    new_mode: Some(0o644),
++                }],
++                changed_lines: 2,
++            },
++            timestamp_ms: 102,
++        }
++        .seal();
++        store.write_object(&forged_energy).unwrap();
++        store.set_head(Some(&forged_energy.id)).unwrap();
++        assert_eq!(verify_node(ws, None, true).unwrap(), ExitCode::from(1));
++    }
++
++    #[test]
++    fn test_crystallize_session_rejects_missing_lock_without_recreating() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path().join("ws");
++        fs::create_dir_all(&ws).unwrap();
++        fs::write(ws.join("val.txt"), "BAD\n").unwrap();
++        fs::write(
++            ws.join(CONFIG_FILE_NAME),
++            "[oracle]\nkind = \"cmd\"\ncommand = \"true\"\n[[invariant]]\nname = \"ok\"\nrun = \"grep -qx OK val.txt\"\n",
++        )
++        .unwrap();
++
++        let (manifest, work_dir) = crate::session::open(&ws).unwrap();
++        let session_dir = work_dir.parent().unwrap().to_path_buf();
++        fs::write(work_dir.join("val.txt"), "OK\n").unwrap();
++        fs::remove_file(session_dir.join("session.lock")).unwrap();
++
++        let res = crystallize_session(&ws, &manifest.id, Some(CollapseMode::Auto), false);
++        assert!(res.is_err());
++        assert!(!session_dir.join("session.lock").exists());
++        let _ = fs::remove_dir_all(&session_dir);
++    }
++}
+diff --git a/src/lattice.rs b/src/lattice.rs
+new file mode 100644
+index 0000000..c60a503
+--- /dev/null
++++ b/src/lattice.rs
+@@ -0,0 +1,948 @@
++use crate::collapse::{FileChange, WorkspaceDiff, validate_diff};
++use crate::world::read_regular_file_strict;
++use anyhow::{Context, Result, bail};
++use serde::{Deserialize, Serialize};
++use std::collections::HashSet;
++use std::fmt;
++use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
++use std::io::{ErrorKind, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++#[cfg(unix)]
++use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
++
++#[cfg(unix)]
++mod unix_open_flags {
++    macro_rules! unix_flags {
++        ( $( $pred:meta => ($nofollow:expr, $nonblock:expr) ),+ $(,)? ) => {
++            $(
++                #[cfg($pred)]
++                const FLAGS: (i32, i32) = ($nofollow, $nonblock);
++            )+
++
++            #[cfg(not(any( $( $pred ),+ )))]
++            const FLAGS: (i32, i32) = {
++                compile_error!("unsupported Unix target for O_NOFOLLOW/O_NONBLOCK");
++                (0, 0)
++            };
++        };
++    }
++
++    unix_flags!(
++        all(
++            any(target_os = "linux", target_os = "android"),
++            any(
++                target_arch = "aarch64",
++                target_arch = "arm",
++                target_arch = "powerpc",
++                target_arch = "powerpc64"
++            )
++        ) => (0o100_000, 0o4_000),
++        all(
++            any(target_os = "linux", target_os = "android"),
++            any(
++                target_arch = "x86_64",
++                target_arch = "x86",
++                target_arch = "riscv64",
++                target_arch = "riscv32",
++                target_arch = "s390x",
++                target_arch = "loongarch64"
++            )
++        ) => (0o400_000, 0o4_000),
++        all(
++            target_os = "linux",
++            any(
++                target_arch = "mips",
++                target_arch = "mips32r6",
++                target_arch = "mips64",
++                target_arch = "mips64r6"
++            )
++        ) => (0o400_000, 0o200),
++        all(
++            target_os = "linux",
++            any(target_arch = "sparc", target_arch = "sparc64")
++        ) => (0o400_000, 0x4000),
++        any(
++            target_os = "macos",
++            target_os = "ios",
++            target_os = "freebsd",
++            target_os = "openbsd",
++            target_os = "netbsd",
++            target_os = "dragonfly"
++        ) => (0x0100, 0x0004),
++        any(target_os = "illumos", target_os = "solaris") => (0x20000, 0x0080),
++    );
++
++    pub(crate) const O_NOFOLLOW: i32 = FLAGS.0;
++    pub(crate) const O_NONBLOCK: i32 = FLAGS.1;
++}
++
++static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
++
++#[derive(Debug)]
++pub enum LatticeError {
++    InvalidId(String),
++    NotFound(String),
++    Tampered(String),
++    Io(anyhow::Error),
++}
++
++impl fmt::Display for LatticeError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::InvalidId(msg) => write!(f, "invalid lattice id: {msg}"),
++            Self::NotFound(msg) => write!(f, "lattice object not found: {msg}"),
++            Self::Tampered(msg) => write!(f, "tampered lattice store: {msg}"),
++            Self::Io(err) => write!(f, "{err:#}"),
++        }
++    }
++}
++
++impl std::error::Error for LatticeError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(err) => Some(err.root_cause()),
++            Self::InvalidId(_) | Self::NotFound(_) | Self::Tampered(_) => None,
++        }
++    }
++}
++
++impl From<anyhow::Error> for LatticeError {
++    fn from(err: anyhow::Error) -> Self {
++        Self::Io(err)
++    }
++}
++
++impl From<std::io::Error> for LatticeError {
++    fn from(err: std::io::Error) -> Self {
++        Self::Io(err.into())
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct StateNode {
++    pub schema_version: u32,
++    pub id: String,
++    pub parent: Option<String>,
++    pub world_before: String,
++    pub world_after: String,
++    pub law_before: String,
++    pub law_after: String,
++    pub energy_before: u64,
++    pub energy_after: u64,
++    pub failing_before: Vec<(String, String)>,
++    pub failing_after: Vec<(String, String)>,
++    pub delta: WorkspaceDiff,
++    pub timestamp_ms: u128,
++}
++
++fn push_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
++    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
++    buf.extend_from_slice(bytes);
++}
++
++fn push_len_str(buf: &mut Vec<u8>, s: &str) {
++    push_len_bytes(buf, s.as_bytes());
++}
++
++fn push_opt_mode(buf: &mut Vec<u8>, mode: Option<u32>) {
++    match mode {
++        None => buf.push(0u8),
++        Some(m) => {
++            buf.push(1u8);
++            buf.extend_from_slice(&m.to_le_bytes());
++        }
++    }
++}
++
++fn push_failing(buf: &mut Vec<u8>, failing: &[(String, String)]) {
++    buf.extend_from_slice(&(failing.len() as u64).to_le_bytes());
++    for (name, run) in failing {
++        push_len_str(buf, name);
++        push_len_str(buf, run);
++    }
++}
++
++impl StateNode {
++    /// Produces the deterministic fixed-width LE binary preimage of all fields except `id`.
++    pub fn canonical_bytes(&self) -> Vec<u8> {
++        let mut buf = Vec::new();
++        buf.extend_from_slice(&self.schema_version.to_le_bytes());
++
++        match &self.parent {
++            None => buf.push(0u8),
++            Some(p) => {
++                buf.push(1u8);
++                push_len_str(&mut buf, p);
++            }
++        }
++
++        push_len_str(&mut buf, &self.world_before);
++        push_len_str(&mut buf, &self.world_after);
++        push_len_str(&mut buf, &self.law_before);
++        push_len_str(&mut buf, &self.law_after);
++        buf.extend_from_slice(&self.energy_before.to_le_bytes());
++        buf.extend_from_slice(&self.energy_after.to_le_bytes());
++        push_failing(&mut buf, &self.failing_before);
++        push_failing(&mut buf, &self.failing_after);
++
++        buf.extend_from_slice(&(self.delta.changed_lines as u64).to_le_bytes());
++        buf.extend_from_slice(&(self.delta.changes.len() as u64).to_le_bytes());
++
++        for change in &self.delta.changes {
++            match change {
++                FileChange::Added { path, bytes, mode } => {
++                    buf.push(0u8);
++                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
++                    push_len_bytes(&mut buf, bytes);
++                    push_opt_mode(&mut buf, *mode);
++                }
++                FileChange::Modified {
++                    path,
++                    old_bytes,
++                    new_bytes,
++                    old_mode,
++                    new_mode,
++                } => {
++                    buf.push(1u8);
++                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
++                    push_len_bytes(&mut buf, old_bytes);
++                    push_len_bytes(&mut buf, new_bytes);
++                    push_opt_mode(&mut buf, *old_mode);
++                    push_opt_mode(&mut buf, *new_mode);
++                }
++                FileChange::Deleted { path, bytes, mode } => {
++                    buf.push(2u8);
++                    push_len_bytes(&mut buf, path.as_os_str().as_encoded_bytes());
++                    push_len_bytes(&mut buf, bytes);
++                    push_opt_mode(&mut buf, *mode);
++                }
++            }
++        }
++
++        buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
++        buf
++    }
++
++    /// Computes and assigns `self.id` from `canonical_bytes()`.
++    pub fn seal(mut self) -> Self {
++        self.id = blake3::hash(&self.canonical_bytes()).to_hex().to_string();
++        self
++    }
++}
++
++pub fn is_valid_hash_64(s: &str) -> bool {
++    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++}
++
++fn is_valid_id_or_prefix(s: &str) -> bool {
++    (8..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++}
++
++#[cfg(unix)]
++fn current_uid() -> u32 {
++    unsafe extern "C" {
++        fn getuid() -> u32;
++    }
++    // SAFETY: `getuid(2)` takes no pointers, has no preconditions, and cannot fail.
++    unsafe { getuid() }
++}
++
++fn verify_private_dir_meta(meta: &fs::Metadata, path: &Path) -> Result<()> {
++    if meta.file_type().is_symlink() || !meta.is_dir() {
++        bail!("refusing symlink or non-directory at {}", path.display());
++    }
++    #[cfg(unix)]
++    {
++        let uid = current_uid();
++        if meta.uid() != uid {
++            bail!(
++                "refusing directory {} owned by uid {} (expected {uid})",
++                path.display(),
++                meta.uid()
++            );
++        }
++        if (meta.mode() & 0o077) != 0 {
++            bail!(
++                "refusing directory {} with insecure mode {:o} (must be 0700)",
++                path.display(),
++                meta.mode() & 0o777
++            );
++        }
++    }
++    Ok(())
++}
++
++fn ensure_private_dir_0700(path: &Path) -> Result<()> {
++    let mut builder = DirBuilder::new();
++    builder.recursive(false);
++    #[cfg(unix)]
++    builder.mode(0o700);
++    match builder.create(path) {
++        Ok(()) => {}
++        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
++        Err(e) => return Err(e).with_context(|| format!("creating directory {}", path.display())),
++    }
++    let meta = fs::symlink_metadata(path)
++        .with_context(|| format!("inspecting directory {}", path.display()))?;
++    verify_private_dir_meta(&meta, path)
++}
++
++pub(crate) fn write_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<()> {
++    match fs::symlink_metadata(dest) {
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Ok(m) if m.is_file() => {}
++        Ok(_) => bail!(
++            "refusing to overwrite symlink or non-regular file at {}",
++            dest.display()
++        ),
++        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dest.display())),
++    }
++
++    let parent = dest
++        .parent()
++        .ok_or_else(|| anyhow::anyhow!("missing parent for {}", dest.display()))?;
++    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
++    let tmp_path = parent.join(format!(".rusteron-tmp-{}-{seq}", std::process::id()));
++
++    let mut opts = OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    opts.mode(0o600);
++
++    let mut file = opts
++        .open(&tmp_path)
++        .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
++
++    let write_res = file
++        .write_all(bytes)
++        .and_then(|()| file.flush())
++        .with_context(|| format!("writing temp file {}", tmp_path.display()));
++    drop(file);
++
++    if let Err(e) = write_res {
++        let _ = fs::remove_file(&tmp_path);
++        return Err(e);
++    }
++
++    if let Err(e) = fs::rename(&tmp_path, dest) {
++        let _ = fs::remove_file(&tmp_path);
++        return Err(e).with_context(|| format!("renaming temp file to {}", dest.display()));
++    }
++    Ok(())
++}
++
++pub(crate) enum LockOutcome {
++    Acquired(File),
++    Missing,
++    WouldBlock,
++}
++
++pub(crate) fn lock_regular_file_mode(
++    lock_path: &Path,
++    create: bool,
++    blocking: bool,
++) -> Result<LockOutcome> {
++    match fs::symlink_metadata(lock_path) {
++        Ok(m) if !m.is_file() => {
++            bail!("refusing non-regular lock file {}", lock_path.display());
++        }
++        Ok(_) => {}
++        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(LockOutcome::Missing),
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Err(e) => return Err(e).with_context(|| format!("inspecting {}", lock_path.display())),
++    }
++
++    let mut opts = OpenOptions::new();
++    opts.read(true).write(true).create(create);
++    #[cfg(unix)]
++    {
++        if create {
++            opts.mode(0o600);
++        }
++        opts.custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK);
++    }
++
++    let file = match opts.open(lock_path) {
++        Ok(f) => f,
++        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(LockOutcome::Missing),
++        Err(e) => return Err(e).with_context(|| format!("opening lock file {}", lock_path.display())),
++    };
++    let fd_meta = file
++        .metadata()
++        .with_context(|| format!("stat lock file {}", lock_path.display()))?;
++    if !fd_meta.is_file() {
++        bail!("opened lock {} is not a regular file", lock_path.display());
++    }
++
++    if blocking {
++        file.lock()
++            .with_context(|| format!("acquiring exclusive lock {}", lock_path.display()))?;
++    } else {
++        match file.try_lock() {
++            Ok(()) => {}
++            Err(TryLockError::WouldBlock) => return Ok(LockOutcome::WouldBlock),
++            Err(e) => {
++                return Err(e)
++                    .with_context(|| format!("trying exclusive lock {}", lock_path.display()));
++            }
++        }
++    }
++
++    let path_meta = match fs::symlink_metadata(lock_path) {
++        Ok(m) => m,
++        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(LockOutcome::Missing),
++        Err(e) => {
++            return Err(e).with_context(|| format!("verifying lock file {}", lock_path.display()));
++        }
++    };
++    if !path_meta.is_file() {
++        bail!("refusing non-regular lock file {}", lock_path.display());
++    }
++    #[cfg(unix)]
++    if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
++        bail!("lock file {} replaced concurrently", lock_path.display());
++    }
++
++    Ok(LockOutcome::Acquired(file))
++}
++
++pub(crate) fn lock_regular_file(lock_path: &Path) -> Result<File> {
++    match lock_regular_file_mode(lock_path, true, true)? {
++        LockOutcome::Acquired(file) => Ok(file),
++        LockOutcome::Missing | LockOutcome::WouldBlock => {
++            unreachable!("blocking create lock cannot return Missing or WouldBlock")
++        }
++    }
++}
++
++pub(crate) fn lock_existing_regular_file(lock_path: &Path) -> Result<File> {
++    match lock_regular_file_mode(lock_path, false, true)? {
++        LockOutcome::Acquired(file) => Ok(file),
++        LockOutcome::Missing => Err(std::io::Error::new(
++            ErrorKind::NotFound,
++            format!("lock file {} does not exist", lock_path.display()),
++        ))
++        .with_context(|| format!("locking existing {}", lock_path.display())),
++        LockOutcome::WouldBlock => {
++            unreachable!("blocking lock cannot return WouldBlock")
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct LatticeStore {
++    root: PathBuf,
++}
++
++impl LatticeStore {
++    /// Initializes or opens .rusteron inside `ws`. Called only by `commit_transition`.
++    pub fn open(ws: &Path) -> Result<Self> {
++        let root = ws.join(".rusteron");
++        ensure_private_dir_0700(&root)?;
++
++        let objects = root.join("objects");
++        ensure_private_dir_0700(&objects)?;
++
++        let gitignore = root.join(".gitignore");
++        match fs::symlink_metadata(&gitignore) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {
++                write_atomic_0600(&gitignore, b"*\n")?;
++            }
++            Err(e) => {
++                return Err(e).with_context(|| format!("inspecting {}", gitignore.display()));
++            }
++            Ok(m) => {
++                if !m.is_file() {
++                    bail!("refusing symlink or non-regular file at {}", gitignore.display());
++                }
++                let (_meta, bytes) = read_regular_file_strict(&gitignore)?;
++                if bytes != b"*\n" {
++                    write_atomic_0600(&gitignore, b"*\n")?;
++                }
++            }
++        }
++
++        Ok(Self { root })
++    }
++
++    /// Opens an existing .rusteron store without creating it when absent.
++    pub fn open_existing(ws: &Path) -> std::result::Result<Option<Self>, LatticeError> {
++        let root = ws.join(".rusteron");
++        match fs::symlink_metadata(&root) {
++            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
++            Err(e) => return Err(LatticeError::Io(e.into())),
++            Ok(m) => {
++                verify_private_dir_meta(&m, &root)
++                    .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
++            }
++        }
++
++        let objects = root.join("objects");
++        match fs::symlink_metadata(&objects) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {}
++            Err(e) => return Err(LatticeError::Io(e.into())),
++            Ok(m) => {
++                verify_private_dir_meta(&m, &objects)
++                    .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
++            }
++        }
++
++        Ok(Some(Self { root }))
++    }
++
++    pub fn lock_exclusive(&self) -> Result<File> {
++        let meta = fs::symlink_metadata(&self.root)
++            .with_context(|| format!("inspecting {}", self.root.display()))?;
++        verify_private_dir_meta(&meta, &self.root)?;
++        lock_regular_file(&self.root.join("LOCK"))
++    }
++
++    pub fn head(&self) -> std::result::Result<Option<String>, LatticeError> {
++        let head_path = self.root.join("HEAD");
++        match fs::symlink_metadata(&head_path) {
++            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
++            Err(e) => return Err(LatticeError::Io(e.into())),
++            Ok(m) if !m.is_file() => {
++                return Err(LatticeError::Tampered(format!(
++                    "HEAD {} is not a regular file",
++                    head_path.display()
++                )));
++            }
++            Ok(_) => {}
++        }
++
++        let (_meta, bytes) = read_regular_file_strict(&head_path).map_err(|e| {
++            LatticeError::Tampered(format!("unable to read regular HEAD {}: {e:#}", head_path.display()))
++        })?;
++        let text = std::str::from_utf8(&bytes)
++            .map_err(|_| LatticeError::Tampered("HEAD is not valid UTF-8".into()))?;
++        let trimmed = text.trim_end_matches(['\r', '\n']);
++        if !is_valid_hash_64(trimmed) {
++            return Err(LatticeError::Tampered(format!(
++                "corrupt HEAD hash {trimmed:?}"
++            )));
++        }
++        Ok(Some(trimmed.to_string()))
++    }
++
++    pub fn set_head(&self, id: Option<&str>) -> Result<()> {
++        let head_path = self.root.join("HEAD");
++        match id {
++            Some(h) => {
++                if !is_valid_hash_64(h) {
++                    bail!("invalid HEAD id {h:?}");
++                }
++                write_atomic_0600(&head_path, format!("{h}\n").as_bytes())
++            }
++            None => match fs::symlink_metadata(&head_path) {
++                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++                Err(e) => Err(e).with_context(|| format!("inspecting {}", head_path.display())),
++                Ok(m) if m.is_file() => match fs::remove_file(&head_path) {
++                    Ok(()) => Ok(()),
++                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++                    Err(e) => Err(e).with_context(|| format!("removing {}", head_path.display())),
++                },
++                Ok(_) => bail!("refusing to remove non-regular HEAD {}", head_path.display()),
++            },
++        }
++    }
++
++    pub fn write_object(&self, node: &StateNode) -> Result<()> {
++        if !is_valid_hash_64(&node.id) {
++            bail!("invalid state node id {:?}", node.id);
++        }
++        let objects = self.root.join("objects");
++        ensure_private_dir_0700(&objects)?;
++        let obj_path = objects.join(format!("{}.json", node.id));
++        let json = serde_json::to_vec_pretty(node).context("serializing state node")?;
++        write_atomic_0600(&obj_path, &json)
++    }
++
++    pub fn remove_object(&self, id: &str) -> Result<()> {
++        if !is_valid_hash_64(id) {
++            bail!("invalid state node id {id:?}");
++        }
++        let obj_path = self.root.join("objects").join(format!("{id}.json"));
++        match fs::symlink_metadata(&obj_path) {
++            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++            Err(e) => Err(e).with_context(|| format!("inspecting {}", obj_path.display())),
++            Ok(m) if m.is_file() => match fs::remove_file(&obj_path) {
++                Ok(()) => Ok(()),
++                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++                Err(e) => Err(e).with_context(|| format!("removing {}", obj_path.display())),
++            },
++            Ok(_) => bail!("refusing to remove non-regular object {}", obj_path.display()),
++        }
++    }
++
++    pub fn load(&self, id_or_prefix: &str) -> std::result::Result<StateNode, LatticeError> {
++        if !is_valid_id_or_prefix(id_or_prefix) {
++            return Err(LatticeError::InvalidId(format!(
++                "expected 8..=64 lowercase hex characters, got {id_or_prefix:?}"
++            )));
++        }
++
++        let objects_dir = self.root.join("objects");
++        match fs::symlink_metadata(&objects_dir) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {
++                return Err(LatticeError::NotFound(format!("object {id_or_prefix} not found")));
++            }
++            Err(e) => return Err(LatticeError::Io(e.into())),
++            Ok(m) => {
++                verify_private_dir_meta(&m, &objects_dir)
++                    .map_err(|e| LatticeError::Tampered(format!("{e:#}")))?;
++            }
++        }
++
++        let (filename_id, obj_path) = if id_or_prefix.len() == 64 {
++            let p = objects_dir.join(format!("{id_or_prefix}.json"));
++            match fs::symlink_metadata(&p) {
++                Err(e) if e.kind() == ErrorKind::NotFound => {
++                    return Err(LatticeError::NotFound(format!(
++                        "object {id_or_prefix} not found"
++                    )));
++                }
++                Err(e) => return Err(LatticeError::Io(e.into())),
++                Ok(m) if !m.is_file() => {
++                    return Err(LatticeError::Tampered(format!(
++                        "object {} is not a regular file",
++                        p.display()
++                    )));
++                }
++                Ok(_) => (id_or_prefix.to_string(), p),
++            }
++        } else {
++            let mut matches = Vec::new();
++            let entries = fs::read_dir(&objects_dir).map_err(|e| LatticeError::Io(e.into()))?;
++            for entry_res in entries {
++                let entry = entry_res.map_err(|e| LatticeError::Io(e.into()))?;
++                let file_name = entry.file_name();
++                let Some(name_str) = file_name.to_str() else {
++                    continue;
++                };
++                let Some(stem) = name_str.strip_suffix(".json") else {
++                    continue;
++                };
++                if !is_valid_hash_64(stem) || !stem.starts_with(id_or_prefix) {
++                    continue;
++                }
++                let p = entry.path();
++                match fs::symlink_metadata(&p) {
++                    Ok(m) if m.is_file() => matches.push((stem.to_string(), p)),
++                    Ok(_) => {
++                        return Err(LatticeError::Tampered(format!(
++                            "matching object {} is not a regular file",
++                            p.display()
++                        )));
++                    }
++                    Err(e) => return Err(LatticeError::Io(e.into())),
++                }
++            }
++            match matches.len() {
++                0 => {
++                    return Err(LatticeError::NotFound(format!(
++                        "object prefix {id_or_prefix} not found"
++                    )));
++                }
++                1 => matches.pop().expect("len == 1"),
++                _ => {
++                    return Err(LatticeError::InvalidId(format!(
++                        "ambiguous object id prefix {id_or_prefix}"
++                    )));
++                }
++            }
++        };
++
++        let (_meta, bytes) = read_regular_file_strict(&obj_path).map_err(|e| {
++            LatticeError::Tampered(format!("unable to read object {}: {e:#}", obj_path.display()))
++        })?;
++        let node: StateNode = serde_json::from_slice(&bytes).map_err(|e| {
++            LatticeError::Tampered(format!("corrupt JSON in object {filename_id}: {e}"))
++        })?;
++
++        if node.schema_version != 1 {
++            return Err(LatticeError::Tampered(format!(
++                "unsupported schema_version {} in {filename_id}",
++                node.schema_version
++            )));
++        }
++        if node.id != filename_id {
++            return Err(LatticeError::Tampered(format!(
++                "object id {} does not match filename {filename_id}",
++                node.id
++            )));
++        }
++        if !is_valid_hash_64(&node.world_before)
++            || !is_valid_hash_64(&node.world_after)
++            || !is_valid_hash_64(&node.law_before)
++            || !is_valid_hash_64(&node.law_after)
++            || !node.parent.as_deref().is_none_or(is_valid_hash_64)
++        {
++            return Err(LatticeError::Tampered(format!(
++                "invalid hash field in object {filename_id}"
++            )));
++        }
++        let expected_id = blake3::hash(&node.canonical_bytes()).to_hex().to_string();
++        if expected_id != node.id {
++            return Err(LatticeError::Tampered(format!(
++                "canonical blake3 mismatch in object {filename_id}"
++            )));
++        }
++        if node.delta.is_empty() {
++            return Err(LatticeError::Tampered(format!(
++                "empty delta in object {filename_id}"
++            )));
++        }
++        let law_changed = node.law_before != node.law_after;
++        if let Err(e) = validate_diff(&node.delta, law_changed, &[]) {
++            return Err(LatticeError::Tampered(format!(
++                "invalid delta in object {filename_id}: {e:#}"
++            )));
++        }
++
++        Ok(node)
++    }
++
++    pub fn log(&self, limit: usize) -> std::result::Result<Vec<StateNode>, LatticeError> {
++        let Some(mut cur_id) = self.head()? else {
++            return Ok(Vec::new());
++        };
++        let mut out = Vec::new();
++        let mut visited = HashSet::new();
++
++        while out.len() < limit {
++            if !visited.insert(cur_id.clone()) {
++                return Err(LatticeError::Tampered("cycle in lattice history".into()));
++            }
++            let node = self.load(&cur_id)?;
++            let next_parent = node.parent.clone();
++            out.push(node);
++            match next_parent {
++                Some(p) => cur_id = p,
++                None => break,
++            }
++        }
++        Ok(out)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tempfile::TempDir;
++
++    fn sample_hash(fill: char) -> String {
++        std::iter::repeat_n(fill, 64).collect()
++    }
++
++    fn sample_node(parent: Option<String>, changed_path: &str, bytes: &[u8]) -> StateNode {
++        StateNode {
++            schema_version: 1,
++            id: String::new(),
++            parent,
++            world_before: sample_hash('a'),
++            world_after: sample_hash('b'),
++            law_before: sample_hash('c'),
++            law_after: sample_hash('c'),
++            energy_before: 10,
++            energy_after: 0,
++            failing_before: vec![("chk".into(), "true".into())],
++            failing_after: vec![],
++            delta: WorkspaceDiff {
++                changes: vec![FileChange::Added {
++                    path: PathBuf::from(changed_path),
++                    bytes: bytes.to_vec(),
++                    mode: Some(0o644),
++                }],
++                changed_lines: 1,
++            },
++            timestamp_ms: 12345,
++        }
++        .seal()
++    }
++
++    #[test]
++    fn test_canonical_bytes_covers_path_and_changed_lines_and_json_immune() {
++        let n1 = sample_node(None, "src/a.rs", b"hello\n");
++        let mut n2 = sample_node(None, "src/b.rs", b"hello\n");
++        assert_ne!(n1.id, n2.id);
++
++        n2.delta.changed_lines = 99;
++        let n3 = n2.clone().seal();
++        assert_ne!(n2.id, n3.id);
++
++        // Re-serializing compact vs pretty JSON does not affect seal verification.
++        let dir = TempDir::new().unwrap();
++        let store = LatticeStore::open(dir.path()).unwrap();
++        let obj_path = dir
++            .path()
++            .join(".rusteron/objects")
++            .join(format!("{}.json", n1.id));
++        fs::write(&obj_path, serde_json::to_vec(&n1).unwrap()).unwrap();
++        let loaded = store.load(&n1.id[..12]).unwrap();
++        assert_eq!(loaded, n1);
++    }
++
++    #[test]
++    fn test_open_existing_does_not_create_store_and_load_classifies_errors() {
++        let dir = TempDir::new().unwrap();
++        assert!(LatticeStore::open_existing(dir.path()).unwrap().is_none());
++        assert!(!dir.path().join(".rusteron").exists());
++
++        let store = LatticeStore::open(dir.path()).unwrap();
++        assert!(store.head().unwrap().is_none());
++        assert!(matches!(store.load("short"), Err(LatticeError::InvalidId(_))));
++        assert!(matches!(
++            store.load("../escape"),
++            Err(LatticeError::InvalidId(_))
++        ));
++        assert!(matches!(
++            store.load("ABCDEF01"),
++            Err(LatticeError::InvalidId(_))
++        ));
++        assert!(matches!(
++            store.load("deadbeef00"),
++            Err(LatticeError::NotFound(_))
++        ));
++
++        let n1 = sample_node(None, "a.txt", b"1\n");
++        store.write_object(&n1).unwrap();
++        store.set_head(Some(&n1.id)).unwrap();
++
++        let obj_path = dir
++            .path()
++            .join(".rusteron/objects")
++            .join(format!("{}.json", n1.id));
++        let mut tampered = n1.clone();
++        tampered.energy_after = 99;
++        fs::write(&obj_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
++        assert!(matches!(
++            store.load(&n1.id),
++            Err(LatticeError::Tampered(_))
++        ));
++
++        fs::write(dir.path().join(".rusteron/HEAD"), "not-a-hash\n").unwrap();
++        assert!(matches!(store.head(), Err(LatticeError::Tampered(_))));
++    }
++
++    #[test]
++    fn test_log_walks_chain_respects_limit_and_rejects_corrupt_links() {
++        let dir = TempDir::new().unwrap();
++        let store = LatticeStore::open(dir.path()).unwrap();
++
++        let n1 = sample_node(None, "a.txt", b"1\n");
++        let n2 = sample_node(Some(n1.id.clone()), "b.txt", b"2\n");
++        let n3 = sample_node(Some(n2.id.clone()), "c.txt", b"3\n");
++        store.write_object(&n1).unwrap();
++        store.write_object(&n2).unwrap();
++        store.write_object(&n3).unwrap();
++        store.set_head(Some(&n3.id)).unwrap();
++
++        let full = store.log(10).unwrap();
++        assert_eq!(full.len(), 3);
++        assert_eq!(full[0].id, n3.id);
++        assert_eq!(full[1].id, n2.id);
++        assert_eq!(full[2].id, n1.id);
++
++        let limited = store.log(2).unwrap();
++        assert_eq!(limited.len(), 2);
++        assert_eq!(limited[0].id, n3.id);
++        assert_eq!(limited[1].id, n2.id);
++        assert!(store.log(0).unwrap().is_empty());
++
++        // Attempting to forge a cycle by altering an object's parent link fails seal check as Tampered.
++        let obj_n2 = dir
++            .path()
++            .join(".rusteron/objects")
++            .join(format!("{}.json", n2.id));
++        let orig_n2 = fs::read(&obj_n2).unwrap();
++        let mut forged = n2.clone();
++        forged.parent = Some(n3.id.clone());
++        fs::write(&obj_n2, serde_json::to_vec(&forged).unwrap()).unwrap();
++        assert!(matches!(store.log(10), Err(LatticeError::Tampered(_))));
++
++        // Restoring n2 repairs the chain; pointing HEAD to a node with missing parent fails NotFound.
++        fs::write(&obj_n2, orig_n2).unwrap();
++        assert_eq!(store.log(10).unwrap().len(), 3);
++
++        let orphan = sample_node(Some(sample_hash('f')), "d.txt", b"4\n");
++        store.write_object(&orphan).unwrap();
++        store.set_head(Some(&orphan.id)).unwrap();
++        assert!(matches!(store.log(10), Err(LatticeError::NotFound(_))));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_open_and_open_existing_reject_insecure_dir_permissions() {
++        use std::os::unix::fs::PermissionsExt;
++
++        for bad_mode in [0o755, 0o777] {
++            let dir = TempDir::new().unwrap();
++            let store_root = dir.path().join(".rusteron");
++            fs::create_dir(&store_root).unwrap();
++            fs::set_permissions(&store_root, fs::Permissions::from_mode(bad_mode)).unwrap();
++
++            assert!(
++                LatticeStore::open(dir.path()).is_err(),
++                "LatticeStore::open must reject .rusteron with mode {:o}",
++                bad_mode
++            );
++            assert!(
++                matches!(
++                    LatticeStore::open_existing(dir.path()),
++                    Err(LatticeError::Tampered(_))
++                ),
++                "LatticeStore::open_existing must return Tampered for .rusteron with mode {:o}",
++                bad_mode
++            );
++
++            let dir_obj = TempDir::new().unwrap();
++            let root_ok = dir_obj.path().join(".rusteron");
++            let objects_bad = root_ok.join("objects");
++            fs::create_dir(&root_ok).unwrap();
++            fs::set_permissions(&root_ok, fs::Permissions::from_mode(0o700)).unwrap();
++            fs::create_dir(&objects_bad).unwrap();
++            fs::set_permissions(&objects_bad, fs::Permissions::from_mode(bad_mode)).unwrap();
++
++            assert!(
++                LatticeStore::open(dir_obj.path()).is_err(),
++                "LatticeStore::open must reject objects dir with mode {:o}",
++                bad_mode
++            );
++            assert!(
++                matches!(
++                    LatticeStore::open_existing(dir_obj.path()),
++                    Err(LatticeError::Tampered(_))
++                ),
++                "LatticeStore::open_existing must return Tampered for objects dir with mode {:o}",
++                bad_mode
++            );
++        }
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_lattice_rejects_symlinks_in_rusteron_paths() {
++        use std::os::unix::fs::symlink;
++
++        let dir = TempDir::new().unwrap();
++        let outside = TempDir::new().unwrap();
++        symlink(outside.path(), dir.path().join(".rusteron")).unwrap();
++        assert!(matches!(
++            LatticeStore::open_existing(dir.path()),
++            Err(LatticeError::Tampered(_))
++        ));
++        assert!(LatticeStore::open(dir.path()).is_err());
++
++        let dir2 = TempDir::new().unwrap();
++        let store = LatticeStore::open(dir2.path()).unwrap();
++        let secret = outside.path().join("secret.txt");
++        fs::write(&secret, "0000\n").unwrap();
++        symlink(&secret, dir2.path().join(".rusteron/HEAD")).unwrap();
++        assert!(matches!(store.head(), Err(LatticeError::Tampered(_))));
++        assert!(store.set_head(Some(&sample_hash('0'))).is_err());
++        assert_eq!(fs::read_to_string(&secret).unwrap(), "0000\n");
++    }
++}
+diff --git a/src/session.rs b/src/session.rs
+new file mode 100644
+index 0000000..d6c910e
+--- /dev/null
++++ b/src/session.rs
+@@ -0,0 +1,646 @@
++use crate::cow::{all_cache_roots, clone_tree_cow, resolve_cache_dir};
++use crate::lattice::{
++    LockOutcome, is_valid_hash_64, lock_existing_regular_file, lock_regular_file,
++    lock_regular_file_mode, write_atomic_0600,
++};
++use crate::world::{merkle_hash, read_regular_file_strict};
++use anyhow::{Context, Result, bail};
++use serde::{Deserialize, Serialize};
++use std::collections::HashSet;
++use std::ffi::{OsStr, OsString};
++use std::fmt::Write as _;
++use std::fs::{self, DirBuilder, File};
++use std::io::{ErrorKind, Read};
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++#[cfg(unix)]
++use std::os::unix::fs::DirBuilderExt;
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct SessionManifest {
++    pub schema_version: u32,
++    pub id: String,
++    pub workspace: PathBuf,
++    pub base_hash: String,
++    pub created_ms: u128,
++}
++
++pub fn validate_session_id(id: &str) -> Result<()> {
++    if !(16..=64).contains(&id.len())
++        || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++    {
++        bail!("invalid session id {id:?}: expected 16..=64 lowercase hex characters");
++    }
++    Ok(())
++}
++
++fn generate_session_id() -> Result<String> {
++    let mut f = File::open("/dev/urandom").context("opening /dev/urandom for session id")?;
++    let mut buf = [0u8; 16];
++    f.read_exact(&mut buf)
++        .context("reading 16 random bytes from /dev/urandom")?;
++    let mut hex = String::with_capacity(32);
++    for b in buf {
++        let _ = write!(&mut hex, "{b:02x}");
++    }
++    Ok(hex)
++}
++
++fn verify_real_dir(path: &Path) -> Result<()> {
++    let meta = fs::symlink_metadata(path)
++        .with_context(|| format!("inspecting directory {}", path.display()))?;
++    if meta.file_type().is_symlink() || !meta.is_dir() {
++        bail!("refusing symlink or non-directory at {}", path.display());
++    }
++    Ok(())
++}
++
++pub fn lock_session(session_dir: &Path) -> Result<File> {
++    verify_real_dir(session_dir)?;
++    lock_regular_file(&session_dir.join("session.lock"))
++}
++
++pub fn lock_existing_session(session_dir: &Path) -> Result<File> {
++    verify_real_dir(session_dir)?;
++    lock_existing_regular_file(&session_dir.join("session.lock"))
++}
++
++fn remove_session_contents_then_lock(session_dir: &Path, lock: Option<File>) -> Result<()> {
++    match fs::symlink_metadata(session_dir) {
++        Err(e) if e.kind() == ErrorKind::NotFound => {
++            drop(lock);
++            return Ok(());
++        }
++        Err(e) => {
++            return Err(e).with_context(|| format!("inspecting {}", session_dir.display()));
++        }
++        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
++            bail!(
++                "refusing symlink or non-directory session path {}",
++                session_dir.display()
++            );
++        }
++        Ok(_) => {}
++    }
++
++    let work_dir = session_dir.join("work");
++    match fs::symlink_metadata(&work_dir) {
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Err(e) => return Err(e).with_context(|| format!("inspecting {}", work_dir.display())),
++        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
++            fs::remove_dir_all(&work_dir)
++                .with_context(|| format!("removing {}", work_dir.display()))?;
++        }
++        Ok(_) => bail!("refusing symlink or non-directory {}", work_dir.display()),
++    }
++
++    let manifest_path = session_dir.join("manifest.json");
++    match fs::symlink_metadata(&manifest_path) {
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Err(e) => return Err(e).with_context(|| format!("inspecting {}", manifest_path.display())),
++        Ok(m) if m.is_file() => match fs::remove_file(&manifest_path) {
++            Ok(()) => {}
++            Err(e) if e.kind() == ErrorKind::NotFound => {}
++            Err(e) => return Err(e).with_context(|| format!("removing {}", manifest_path.display())),
++        },
++        Ok(_) => bail!("refusing non-regular manifest {}", manifest_path.display()),
++    }
++
++    let entries = match fs::read_dir(session_dir) {
++        Ok(e) => e,
++        Err(e) if e.kind() == ErrorKind::NotFound => {
++            drop(lock);
++            return Ok(());
++        }
++        Err(e) => return Err(e).with_context(|| format!("listing {}", session_dir.display())),
++    };
++    for entry in entries.flatten() {
++        if entry.file_name() == OsStr::new("session.lock") {
++            continue;
++        }
++        let p = entry.path();
++        match fs::symlink_metadata(&p) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {}
++            Err(e) => return Err(e).with_context(|| format!("inspecting {}", p.display())),
++            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
++                fs::remove_dir_all(&p)
++                    .with_context(|| format!("removing {}", p.display()))?;
++            }
++            Ok(_) => match fs::remove_file(&p) {
++                Ok(()) => {}
++                Err(e) if e.kind() == ErrorKind::NotFound => {}
++                Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
++            },
++        }
++    }
++
++    if lock.is_some() {
++        let lock_path = session_dir.join("session.lock");
++        match fs::symlink_metadata(&lock_path) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {}
++            Err(e) => return Err(e).with_context(|| format!("inspecting {}", lock_path.display())),
++            Ok(m) if m.is_file() => {
++                let _ = fs::remove_file(&lock_path);
++            }
++            Ok(_) => bail!("refusing non-regular session lock {}", lock_path.display()),
++        }
++    }
++
++    drop(lock);
++    match fs::remove_dir(session_dir) {
++        Ok(()) => Ok(()),
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(e).with_context(|| format!("removing session dir {}", session_dir.display())),
++    }
++}
++
++pub fn remove_locked(session_dir: &Path, lock: File) -> Result<()> {
++    remove_session_contents_then_lock(session_dir, Some(lock))
++}
++
++pub fn open(ws: &Path) -> Result<(SessionManifest, PathBuf)> {
++    let canonical_ws = fs::canonicalize(ws)
++        .with_context(|| format!("canonicalizing workspace {}", ws.display()))?;
++    let sessions_root = resolve_cache_dir(&canonical_ws, "sessions")?;
++    let id = generate_session_id()?;
++    let session_dir = sessions_root.join(&id);
++
++    let mut builder = DirBuilder::new();
++    builder.recursive(false);
++    #[cfg(unix)]
++    builder.mode(0o700);
++    builder
++        .create(&session_dir)
++        .with_context(|| format!("creating session dir {}", session_dir.display()))?;
++
++    let lock = match lock_session(&session_dir) {
++        Ok(f) => f,
++        Err(e) => {
++            let _ = fs::remove_dir(&session_dir);
++            return Err(e);
++        }
++    };
++
++    let res = (|| -> Result<(SessionManifest, PathBuf)> {
++        let work_dir = session_dir.join("work");
++        clone_tree_cow(&canonical_ws, &work_dir)?;
++        let base_hash = merkle_hash(&work_dir)?;
++        let created_ms = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_millis();
++        let manifest = SessionManifest {
++            schema_version: 1,
++            id: id.clone(),
++            workspace: canonical_ws.clone(),
++            base_hash,
++            created_ms,
++        };
++        let bytes = serde_json::to_vec_pretty(&manifest).context("serializing session manifest")?;
++        write_atomic_0600(&session_dir.join("manifest.json"), &bytes)?;
++        Ok((manifest, work_dir))
++    })();
++
++    match res {
++        Ok(out) => {
++            drop(lock);
++            Ok(out)
++        }
++        Err(e) => {
++            let _ = remove_locked(&session_dir, lock);
++            Err(e)
++        }
++    }
++}
++
++fn read_verified_manifest(
++    session_dir: &Path,
++    expected_id: &str,
++    canonical_ws: &Path,
++) -> Result<(SessionManifest, PathBuf)> {
++    verify_real_dir(session_dir)?;
++    let manifest_path = session_dir.join("manifest.json");
++    let (_meta, bytes) = read_regular_file_strict(&manifest_path)?;
++    let manifest: SessionManifest = serde_json::from_slice(&bytes)
++        .with_context(|| format!("parsing session manifest {}", manifest_path.display()))?;
++    if manifest.schema_version != 1 {
++        bail!("unsupported session schema_version {}", manifest.schema_version);
++    }
++    if manifest.id != expected_id {
++        bail!(
++            "session manifest id {} does not match directory {expected_id}",
++            manifest.id
++        );
++    }
++    if manifest.workspace != canonical_ws {
++        bail!(
++            "session {expected_id} belongs to workspace {}, not {}",
++            manifest.workspace.display(),
++            canonical_ws.display()
++        );
++    }
++    if !is_valid_hash_64(&manifest.base_hash) {
++        bail!("invalid base_hash in session {expected_id}");
++    }
++    let work_dir = session_dir.join("work");
++    verify_real_dir(&work_dir)?;
++    Ok((manifest, work_dir))
++}
++
++pub(crate) fn resolve_session_dir(ws: &Path, id: &str) -> Result<(PathBuf, PathBuf)> {
++    validate_session_id(id)?;
++    let canonical_ws = fs::canonicalize(ws)
++        .with_context(|| format!("canonicalizing workspace {}", ws.display()))?;
++    let sessions_root = resolve_cache_dir(&canonical_ws, "sessions")?;
++    let session_dir = sessions_root.join(id);
++    Ok((canonical_ws, session_dir))
++}
++
++pub(crate) fn load_verified_under_lock(
++    canonical_ws: &Path,
++    id: &str,
++    session_dir: &Path,
++    _lock: &File,
++) -> Result<(SessionManifest, PathBuf)> {
++    read_verified_manifest(session_dir, id, canonical_ws)
++}
++
++pub fn load(ws: &Path, id: &str) -> Result<(SessionManifest, PathBuf)> {
++    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
++    read_verified_manifest(&session_dir, id, &canonical_ws)
++}
++
++enum GcLockState {
++    Acquired(File),
++    Missing,
++    BusyOrUnsafe,
++}
++
++fn try_acquire_existing_lock(lock_path: &Path) -> GcLockState {
++    match lock_regular_file_mode(lock_path, false, false) {
++        Ok(LockOutcome::Acquired(file)) => GcLockState::Acquired(file),
++        Ok(LockOutcome::Missing) => GcLockState::Missing,
++        Ok(LockOutcome::WouldBlock) | Err(_) => GcLockState::BusyOrUnsafe,
++    }
++}
++
++fn list_non_symlink_subdirs(dir: &Path) -> Vec<(OsString, PathBuf, fs::Metadata)> {
++    let Ok(entries) = fs::read_dir(dir) else {
++        return Vec::new();
++    };
++    let mut out = Vec::new();
++    for entry in entries.flatten() {
++        let path = entry.path();
++        let Ok(meta) = fs::symlink_metadata(&path) else {
++            continue;
++        };
++        if !meta.file_type().is_symlink() && meta.is_dir() {
++            out.push((entry.file_name(), path, meta));
++        }
++    }
++    out
++}
++
++pub fn list(ws: &Path) -> Result<Vec<(SessionManifest, PathBuf)>> {
++    let canonical_ws = fs::canonicalize(ws)
++        .with_context(|| format!("canonicalizing workspace {}", ws.display()))?;
++    let roots = all_cache_roots("sessions")?;
++    let mut seen_ids = HashSet::new();
++    let mut out = Vec::new();
++
++    for root in roots {
++        for (file_name, session_dir, _meta) in list_non_symlink_subdirs(&root) {
++            let Some(id_str) = file_name.to_str() else {
++                continue;
++            };
++            if validate_session_id(id_str).is_err() {
++                continue;
++            }
++
++            let manifest_path = session_dir.join("manifest.json");
++            match fs::symlink_metadata(&manifest_path) {
++                // In-flight open acquires session.lock before writing manifest.json
++                // atomically, so missing manifests are skipped cleanly.
++                Err(e) if e.kind() == ErrorKind::NotFound => continue,
++                Ok(m) if !m.is_file() => continue,
++                Err(_) => continue,
++                Ok(_) => {}
++            }
++
++            if let Ok((manifest, work_dir)) =
++                read_verified_manifest(&session_dir, id_str, &canonical_ws)
++                && seen_ids.insert(manifest.id.clone())
++            {
++                out.push((manifest, work_dir));
++            }
++        }
++    }
++
++    out.sort_by(|a, b| {
++        a.0.created_ms
++            .cmp(&b.0.created_ms)
++            .then_with(|| a.0.id.cmp(&b.0.id))
++    });
++    Ok(out)
++}
++
++pub fn discard(ws: &Path, id: &str) -> Result<()> {
++    let (canonical_ws, session_dir) = resolve_session_dir(ws, id)?;
++    let lock = lock_existing_session(&session_dir)?;
++    let (_manifest, _work_dir) =
++        load_verified_under_lock(&canonical_ws, id, &session_dir, &lock)?;
++    remove_locked(&session_dir, lock)
++}
++
++fn entry_age_secs(meta: &fs::Metadata, now: SystemTime) -> u64 {
++    meta.modified()
++        .ok()
++        .and_then(|m| now.duration_since(m).ok())
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++fn reap_session_dir(session_dir: &Path, lock: Option<File>) -> bool {
++    remove_session_contents_then_lock(session_dir, lock).is_ok()
++}
++
++fn gc_sessions_in_roots(roots: &[PathBuf], max_age_secs: u64, now: SystemTime) -> usize {
++    let mut reaped = 0usize;
++    let now_ms = now
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis();
++
++    for root in roots {
++        for (_name, session_dir, meta) in list_non_symlink_subdirs(root) {
++            let dir_age = entry_age_secs(&meta, now);
++
++            let (lock_opt, lock_absent) =
++                match try_acquire_existing_lock(&session_dir.join("session.lock")) {
++                    GcLockState::BusyOrUnsafe => continue,
++                    GcLockState::Acquired(f) => (Some(f), false),
++                    GcLockState::Missing => (None, true),
++                };
++
++            let manifest_opt: Option<SessionManifest> =
++                read_regular_file_strict(&session_dir.join("manifest.json"))
++                    .ok()
++                    .and_then(|(_, b)| serde_json::from_slice(&b).ok())
++                    .filter(|m: &SessionManifest| {
++                        m.schema_version == 1 && is_valid_hash_64(&m.base_hash)
++                    });
++
++            let should_reap = match (manifest_opt, lock_absent) {
++                (Some(manifest), false) => {
++                    let manifest_age = now_ms
++                        .checked_sub(manifest.created_ms)
++                        .map(|ms| (ms / 1000) as u64)
++                        .unwrap_or(dir_age);
++                    !manifest.workspace.exists()
++                        || dir_age >= max_age_secs
++                        || manifest_age >= max_age_secs
++                }
++                _ => dir_age >= max_age_secs.max(5),
++            };
++
++            if should_reap && reap_session_dir(&session_dir, lock_opt) {
++                reaped += 1;
++            }
++        }
++    }
++
++    reaped
++}
++
++fn gc_run_dir(run_dir: &Path, max_age_secs: u64, now: SystemTime) -> usize {
++    let mut reaped = 0usize;
++    for (branch_name, branch_dir, branch_meta) in list_non_symlink_subdirs(run_dir) {
++        let mut lock_name = branch_name;
++        lock_name.push(".lock");
++        let lock_path = run_dir.join(lock_name);
++
++        let (lock_opt, lock_absent) = match try_acquire_existing_lock(&lock_path) {
++            GcLockState::BusyOrUnsafe => continue,
++            GcLockState::Acquired(f) => (Some(f), false),
++            GcLockState::Missing => (None, true),
++        };
++
++        let effective_max_age = if lock_absent {
++            max_age_secs.max(5)
++        } else {
++            max_age_secs
++        };
++        if entry_age_secs(&branch_meta, now) >= effective_max_age
++            && fs::remove_dir_all(&branch_dir).is_ok()
++        {
++            if !lock_absent {
++                let _ = fs::remove_file(&lock_path);
++            }
++            drop(lock_opt);
++            reaped += 1;
++        }
++    }
++    reaped
++}
++
++fn gc_runs_in_roots(roots: &[PathBuf], max_age_secs: u64, now: SystemTime) -> usize {
++    let mut reaped = 0usize;
++
++    for runs_root in roots {
++        for (_short_name, short_dir, _short_meta) in list_non_symlink_subdirs(runs_root) {
++            for (_run_name, run_dir, _run_meta) in list_non_symlink_subdirs(&short_dir) {
++                reaped += gc_run_dir(&run_dir, max_age_secs, now);
++                let _ = fs::remove_dir(&run_dir);
++            }
++            let _ = fs::remove_dir(&short_dir);
++        }
++    }
++
++    reaped
++}
++
++pub fn gc(max_age_secs: u64) -> Result<usize> {
++    let now = SystemTime::now();
++    let session_roots = all_cache_roots("sessions")?;
++    let run_roots = all_cache_roots("runs")?;
++    let mut reaped = 0usize;
++    reaped += gc_sessions_in_roots(&session_roots, max_age_secs, now);
++    reaped += gc_runs_in_roots(&run_roots, max_age_secs, now);
++    Ok(reaped)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tempfile::TempDir;
++
++    #[test]
++    fn test_validate_session_id_rejects_traversal_and_bad_formats() {
++        assert!(validate_session_id("0123456789abcdef").is_ok());
++        assert!(validate_session_id("0123456789abcdef0123456789abcdef").is_ok());
++
++        for bad in [
++            "",
++            "short",
++            "../../x",
++            "0123456789ABCDEF",
++            "0123456789abcdef/sub",
++            "../0123456789abcdef",
++            "0123456789abcdeg",
++        ] {
++            assert!(
++                validate_session_id(bad).is_err(),
++                "expected rejection for session id {bad:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_open_load_list_discard_and_inflight_skip() {
++        let dir = TempDir::new().unwrap();
++        let ws = dir.path().join("ws");
++        fs::create_dir_all(&ws).unwrap();
++        fs::write(ws.join("hello.txt"), "world\n").unwrap();
++
++        let (manifest, work_dir) = open(&ws).unwrap();
++        assert_eq!(manifest.schema_version, 1);
++        assert_eq!(manifest.id.len(), 32);
++        assert!(work_dir.join("hello.txt").is_file());
++
++        let (loaded, loaded_work) = load(&ws, &manifest.id).unwrap();
++        assert_eq!(loaded, manifest);
++        assert_eq!(loaded_work, work_dir);
++
++        let listed = list(&ws).unwrap();
++        assert!(listed.iter().any(|(m, _)| m.id == manifest.id));
++
++        // Simulate an in-flight session open (session.lock held, no manifest.json yet):
++        // list() must skip it silently without erroring.
++        let sessions_root = work_dir.parent().unwrap().parent().unwrap();
++        let inflight_dir = sessions_root.join("fedcba9876543210fedcba9876543210");
++        fs::create_dir_all(&inflight_dir).unwrap();
++        let _inflight_lock = lock_session(&inflight_dir).unwrap();
++        let listed2 = list(&ws).unwrap();
++        assert!(listed2.iter().any(|(m, _)| m.id == manifest.id));
++        drop(_inflight_lock);
++        let _ = fs::remove_dir_all(&inflight_dir);
++
++        discard(&ws, &manifest.id).unwrap();
++        assert!(load(&ws, &manifest.id).is_err());
++
++        // discard on a session missing session.lock must fail and NEVER recreate session.lock.
++        let (m2, w2) = open(&ws).unwrap();
++        let sess_dir2 = w2.parent().unwrap().to_path_buf();
++        fs::remove_file(sess_dir2.join("session.lock")).unwrap();
++        assert!(discard(&ws, &m2.id).is_err());
++        assert!(!sess_dir2.join("session.lock").exists());
++        let _ = fs::remove_dir_all(&sess_dir2);
++    }
++
++    #[test]
++    fn test_gc_respects_locks_and_lockless_grace_period() {
++        let dir = TempDir::new().unwrap();
++        let sessions_root = dir.path().join("sessions");
++        let runs_root = dir.path().join("runs");
++        fs::create_dir_all(&sessions_root).unwrap();
++        fs::create_dir_all(&runs_root).unwrap();
++
++        let live_ws = dir.path().join("live_ws");
++        fs::create_dir_all(&live_ws).unwrap();
++
++        // 1. Fresh lockless session dir (missing session.lock & manifest.json):
++        // gc(0) must respect 5s grace period and NOT reap it!
++        let lockless_sess = sessions_root.join("00000000000000000000000000000001");
++        fs::create_dir_all(&lockless_sess).unwrap();
++        assert_eq!(gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now()), 0);
++        assert!(lockless_sess.exists());
++
++        // 2. Active locked session dir: gc(0) must NOT reap while lock is held!
++        let active_sess = sessions_root.join("00000000000000000000000000000002");
++        fs::create_dir_all(active_sess.join("work")).unwrap();
++        let active_lock = lock_session(&active_sess).unwrap();
++        let active_manifest = SessionManifest {
++            schema_version: 1,
++            id: "00000000000000000000000000000002".into(),
++            workspace: fs::canonicalize(&live_ws).unwrap(),
++            base_hash: "a".repeat(64),
++            created_ms: 1,
++        };
++        write_atomic_0600(
++            &active_sess.join("manifest.json"),
++            &serde_json::to_vec(&active_manifest).unwrap(),
++        )
++        .unwrap();
++        assert_eq!(gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now()), 0);
++        assert!(active_sess.exists());
++
++        // Once lock is dropped, gc(0) reaps active_sess cleanly!
++        drop(active_lock);
++        assert_eq!(gc_sessions_in_roots(std::slice::from_ref(&sessions_root), 0, SystemTime::now()), 1);
++        assert!(!active_sess.exists());
++
++        // 3. Stale unlocked run branch gets reaped and empty parents get pruned; active locked branch stays!
++        let run_dir = runs_root.join("abcdef123456").join("run-1");
++        let stale_branch = run_dir.join("branch-stale");
++        let live_branch = run_dir.join("branch-live");
++        fs::create_dir_all(&stale_branch).unwrap();
++        fs::create_dir_all(&live_branch).unwrap();
++        let stale_lock = lock_regular_file(&run_dir.join("branch-stale.lock")).unwrap();
++        drop(stale_lock);
++        let live_lock = lock_regular_file(&run_dir.join("branch-live.lock")).unwrap();
++
++        assert_eq!(gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now()), 1);
++        assert!(!stale_branch.exists());
++        assert!(live_branch.exists());
++
++        drop(live_lock);
++        assert_eq!(gc_runs_in_roots(std::slice::from_ref(&runs_root), 0, SystemTime::now()), 1);
++        assert!(!run_dir.exists());
++        assert!(!runs_root.join("abcdef123456").exists());
++    }
++
++    #[test]
++    fn test_lock_existing_session_never_creates_and_reap_removes_contents_before_lock() {
++        let dir = TempDir::new().unwrap();
++        let sess_dir = dir.path().join("00000000000000000000000000000099");
++        fs::create_dir_all(&sess_dir).unwrap();
++
++        // 1. Missing session.lock must fail with NotFound and NEVER recreate session.lock.
++        let err = lock_existing_session(&sess_dir).unwrap_err();
++        let io_not_found = err
++            .chain()
++            .filter_map(|e| e.downcast_ref::<std::io::Error>())
++            .any(|ioe| ioe.kind() == ErrorKind::NotFound);
++        assert!(io_not_found, "expected NotFound error, got: {err:#}");
++        assert!(!sess_dir.join("session.lock").exists());
++
++        // 2. If work removal fails (non-dir work entry), manifest.json and session.lock stay intact.
++        let lock1 = lock_session(&sess_dir).unwrap();
++        fs::write(sess_dir.join("work"), b"not-a-dir").unwrap();
++        fs::write(sess_dir.join("manifest.json"), b"{}").unwrap();
++        assert!(!reap_session_dir(&sess_dir, Some(lock1)));
++        assert!(sess_dir.join("manifest.json").exists());
++        assert!(sess_dir.join("session.lock").exists());
++
++        // 3. If work/ succeeds removal but manifest.json fails (directory instead of regular file),
++        // work/ is already gone while session.lock STILL remains intact (lock unlinked AFTER contents!).
++        fs::remove_file(sess_dir.join("work")).unwrap();
++        fs::create_dir_all(sess_dir.join("work")).unwrap();
++        fs::write(sess_dir.join("work/file.txt"), b"x").unwrap();
++        fs::remove_file(sess_dir.join("manifest.json")).unwrap();
++        fs::create_dir_all(sess_dir.join("manifest.json")).unwrap();
++        let lock2 = lock_existing_session(&sess_dir).unwrap();
++        assert!(!reap_session_dir(&sess_dir, Some(lock2)));
++        assert!(!sess_dir.join("work").exists());
++        assert!(sess_dir.join("session.lock").exists());
++
++        // 4. Clean session directory + valid lock -> reap removes everything cleanly.
++        fs::remove_dir_all(sess_dir.join("manifest.json")).unwrap();
++        fs::create_dir_all(sess_dir.join("work")).unwrap();
++        fs::write(sess_dir.join("manifest.json"), b"{}").unwrap();
++        let lock3 = lock_existing_session(&sess_dir).unwrap();
++        assert!(reap_session_dir(&sess_dir, Some(lock3)));
++        assert!(!sess_dir.exists());
++    }
++}
+diff --git a/tests/v10_lattice_proof.rs b/tests/v10_lattice_proof.rs
+new file mode 100644
+index 0000000..081a887
+--- /dev/null
++++ b/tests/v10_lattice_proof.rs
+@@ -0,0 +1,984 @@
++use rusteron::collapse::{
++    FileChange, WorkspaceDiff, apply_diff_atomic_checked, validate_diff,
++};
++use rusteron::lattice::StateNode;
++use rusteron::world::{law_hash, merkle_hash};
++use serde_json::Value;
++use std::fs;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Output, Stdio};
++use tempfile::TempDir;
++
++fn rusteron_bin() -> &'static str {
++    env!("CARGO_BIN_EXE_rusteron")
++}
++
++fn run_rusteron(ws: &Path, cache_home: &Path, args: &[&str]) -> Output {
++    Command::new(rusteron_bin())
++        .args(args)
++        .current_dir(ws)
++        .env("XDG_CACHE_HOME", cache_home)
++        .output()
++        .expect("failed to execute rusteron binary")
++}
++
++fn run_rusteron_stdin(ws: &Path, cache_home: &Path, args: &[&str], stdin_data: &str) -> Output {
++    let mut child = Command::new(rusteron_bin())
++        .args(args)
++        .current_dir(ws)
++        .env("XDG_CACHE_HOME", cache_home)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .expect("failed to spawn rusteron binary");
++
++    if let Some(mut stdin) = child.stdin.take() {
++        stdin.write_all(stdin_data.as_bytes()).unwrap();
++    }
++    child.wait_with_output().unwrap()
++}
++
++fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
++    let p = root.join(rel);
++    if let Some(parent) = p.parent() {
++        fs::create_dir_all(parent).unwrap();
++    }
++    fs::write(p, bytes).unwrap();
++}
++
++fn setup_workspace() -> (TempDir, PathBuf, PathBuf) {
++    let tmp = TempDir::new().unwrap();
++    let ws = tmp.path().join("ws");
++    let cache = tmp.path().join("cache");
++    fs::create_dir_all(&ws).unwrap();
++    fs::create_dir_all(&cache).unwrap();
++    (tmp, ws, cache)
++}
++
++fn open_session(ws: &Path, cache: &Path) -> (String, PathBuf) {
++    let out = run_rusteron(ws, cache, &["open", "--json"]);
++    assert_eq!(
++        out.status.code(),
++        Some(0),
++        "rusteron open --json failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&out.stdout),
++        String::from_utf8_lossy(&out.stderr)
++    );
++    let val: Value = serde_json::from_slice(&out.stdout).expect("open --json invalid JSON");
++    let id = val["id"].as_str().expect("missing id").to_string();
++    let work_dir = PathBuf::from(val["work_dir"].as_str().expect("missing work_dir"));
++    (id, work_dir)
++}
++
++fn read_head_id(ws: &Path) -> String {
++    fs::read_to_string(ws.join(".rusteron/HEAD"))
++        .unwrap()
++        .trim()
++        .to_string()
++}
++
++#[test]
++fn proof_self_hosting_status_never_mutates_workspace_or_rusteron() {
++    // 1. Self-hosting check on current manifest workspace (guarded against recursive test loop).
++    if std::env::var_os("RUSTERON_SELF_HOST_SKIP").is_none() {
++        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
++        let before_hash = merkle_hash(manifest_dir).unwrap();
++        let had_rusteron = manifest_dir.join(".rusteron").exists();
++
++        let out = Command::new(rusteron_bin())
++            .arg("status")
++            .current_dir(manifest_dir)
++            .env("RUSTERON_SELF_HOST_SKIP", "1")
++            .output()
++            .expect("failed to run self-hosting rusteron status");
++
++        assert_eq!(
++            out.status.code(),
++            Some(0),
++            "self-hosting status failed: stdout={}, stderr={}",
++            String::from_utf8_lossy(&out.stdout),
++            String::from_utf8_lossy(&out.stderr)
++        );
++        assert_eq!(
++            merkle_hash(manifest_dir).unwrap(),
++            before_hash,
++            "self-hosting status mutated live workspace"
++        );
++        assert_eq!(
++            manifest_dir.join(".rusteron").exists(),
++            had_rusteron,
++            "self-hosting status created or removed .rusteron"
++        );
++    }
++
++    // 2. Hostile invariant attempting live_poison + .rusteron creation must NEVER touch live W!
++    let (_tmp, ws, cache) = setup_workspace();
++    write_file(&ws, "clean.txt", b"PURE\n");
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 10
++
++[[invariant]]
++name = "poison-attempt"
++kind = "command"
++run = "touch live_poison && mkdir -p .rusteron && touch .rusteron/poison"
++weight = 10
++"#,
++    );
++
++    let before = merkle_hash(&ws).unwrap();
++
++    let status_out = run_rusteron(&ws, &cache, &["status"]);
++    assert_eq!(status_out.status.code(), Some(0));
++    assert!(!ws.join("live_poison").exists());
++    assert!(!ws.join(".rusteron").exists());
++    assert_eq!(merkle_hash(&ws).unwrap(), before);
++    assert_eq!(
++        fs::read_dir(cache.join("rusteron/runs"))
++            .map(|d| d.count())
++            .unwrap_or(0),
++        0,
++        "status probe must clean up CoW branches"
++    );
++
++    let payload = serde_json::json!({
++        "cwd": ws,
++        "terminationReason": "NO_TOOL_CALL",
++        "continuationActive": false
++    })
++    .to_string();
++    let mut child = Command::new(rusteron_bin())
++        .arg("hook-stop")
++        .env("XDG_CACHE_HOME", &cache)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .unwrap();
++    child
++        .stdin
++        .take()
++        .unwrap()
++        .write_all(payload.as_bytes())
++        .unwrap();
++    let hook_out = child.wait_with_output().unwrap();
++    assert_eq!(hook_out.status.code(), Some(0));
++    assert!(!ws.join("live_poison").exists());
++    assert!(!ws.join(".rusteron").exists());
++    assert_eq!(merkle_hash(&ws).unwrap(), before);
++}
++
++#[test]
++fn proof_bidirectional_file_dir_swaps_and_revert() {
++    let (_tmp, ws, cache) = setup_workspace();
++    write_file(&ws, "swap_a", b"was-file-a\n");
++    write_file(&ws, "swap_b/sub", b"was-sub-b\n");
++    write_file(&ws, "state.txt", b"BROKEN\n");
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[field]
++collapse = "ask"
++
++[[invariant]]
++name = "check-swapped"
++kind = "command"
++run = "test -f swap_a/sub && test -f swap_b && grep -qx OK state.txt"
++weight = 10
++"#,
++    );
++
++    assert!(!ws.join(".git").exists());
++    let h_before = merkle_hash(&ws).unwrap();
++
++    let (sid, work_dir) = open_session(&ws, &cache);
++
++    // Bidirectional swaps inside work_dir: file -> dir/sub AND dir/sub -> file.
++    fs::remove_file(work_dir.join("swap_a")).unwrap();
++    fs::create_dir_all(work_dir.join("swap_a")).unwrap();
++    fs::write(work_dir.join("swap_a/sub"), b"now-sub-a\n").unwrap();
++
++    fs::remove_dir_all(work_dir.join("swap_b")).unwrap();
++    fs::write(work_dir.join("swap_b"), b"now-file-b\n").unwrap();
++    fs::write(work_dir.join("state.txt"), b"OK\n").unwrap();
++
++    let cryst = run_rusteron(&ws, &cache, &["crystallize", &sid, "--collapse", "auto"]);
++    assert_eq!(
++        cryst.status.code(),
++        Some(0),
++        "crystallize failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&cryst.stdout),
++        String::from_utf8_lossy(&cryst.stderr)
++    );
++    assert!(ws.join("swap_a/sub").is_file());
++    assert!(ws.join("swap_b").is_file());
++    assert_eq!(fs::read(ws.join("swap_a/sub")).unwrap(), b"now-sub-a\n");
++    assert_eq!(fs::read(ws.join("swap_b")).unwrap(), b"now-file-b\n");
++
++    let ver = run_rusteron(&ws, &cache, &["verify", "--allow-unsafe-replay"]);
++    assert_eq!(
++        ver.status.code(),
++        Some(0),
++        "verify failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&ver.stdout),
++        String::from_utf8_lossy(&ver.stderr)
++    );
++
++    let rev = run_rusteron_stdin(&ws, &cache, &["revert"], "y\n");
++    assert_eq!(
++        rev.status.code(),
++        Some(0),
++        "revert failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&rev.stdout),
++        String::from_utf8_lossy(&rev.stderr)
++    );
++    assert_eq!(merkle_hash(&ws).unwrap(), h_before);
++    assert!(ws.join("swap_a").is_file());
++    assert!(ws.join("swap_b/sub").is_file());
++}
++
++#[cfg(unix)]
++#[test]
++fn proof_unitarity_revert_binary_chmod_and_tamper_rejection() {
++    use std::os::unix::fs::PermissionsExt;
++
++    let (_tmp, ws, cache) = setup_workspace();
++    write_file(&ws, "script.sh", b"#!/bin/sh\necho old\n");
++    fs::set_permissions(ws.join("script.sh"), fs::Permissions::from_mode(0o644)).unwrap();
++    write_file(&ws, "state.txt", b"BROKEN\n");
++    write_file(&ws, ".gitignore", b".env\n");
++    write_file(&ws, ".env", b"SECRET=stay\n");
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[field]
++protect = ["tests/"]
++
++[[invariant]]
++name = "check-ok"
++kind = "command"
++run = "test -x script.sh && test -f bin.dat && grep -qx OK state.txt"
++weight = 10
++"#,
++    );
++    write_file(&ws, "tests/keep.rs", b"fn keep() {}\n");
++
++    assert!(!ws.join(".git").exists());
++    let h_before = merkle_hash(&ws).unwrap();
++
++    let (sid, work_dir) = open_session(&ws, &cache);
++    fs::set_permissions(work_dir.join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
++    fs::write(work_dir.join("bin.dat"), [0x00, 0xff, 0xfe, 0x01]).unwrap();
++    fs::write(work_dir.join("state.txt"), b"OK\n").unwrap();
++
++    let cryst = run_rusteron(&ws, &cache, &["crystallize", &sid, "--collapse", "auto"]);
++    assert_eq!(
++        cryst.status.code(),
++        Some(0),
++        "crystallize failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&cryst.stdout),
++        String::from_utf8_lossy(&cryst.stderr)
++    );
++    let head_id = read_head_id(&ws);
++    let obj_path = ws.join(".rusteron/objects").join(format!("{head_id}.json"));
++    let orig_obj_bytes = fs::read(&obj_path).unwrap();
++
++    // 1. Raw-edited object file MUST fail revert with exit 1.
++    let mut raw_val: Value = serde_json::from_slice(&orig_obj_bytes).unwrap();
++    raw_val["energy_before"] = serde_json::json!(999);
++    fs::write(&obj_path, serde_json::to_vec_pretty(&raw_val).unwrap()).unwrap();
++    let bad_raw = run_rusteron_stdin(&ws, &cache, &["revert"], "y\n");
++    assert_eq!(bad_raw.status.code(), Some(1), "tampered object must fail revert with exit 1");
++
++    // 2. Re-sealed forged objects touching gitignored .env, protected tests/keep.rs, or mismatched post-image MUST fail revert with exit 1.
++    let orig_node: StateNode = serde_json::from_slice(&orig_obj_bytes).unwrap();
++    let cur_world = merkle_hash(&ws).unwrap();
++    let cur_law = law_hash(&ws, &[PathBuf::from("tests")]).unwrap();
++
++    for (tag, bad_delta) in [
++        (
++            "gitignored .env",
++            WorkspaceDiff {
++                changes: vec![FileChange::Deleted {
++                    path: PathBuf::from(".env"),
++                    bytes: b"PWNED=1\n".to_vec(),
++                    mode: Some(0o644),
++                }],
++                changed_lines: 1,
++            },
++        ),
++        (
++            "protected tests/keep.rs",
++            WorkspaceDiff {
++                changes: vec![FileChange::Modified {
++                    path: PathBuf::from("tests/keep.rs"),
++                    old_bytes: b"fn evil() {}\n".to_vec(),
++                    new_bytes: b"fn keep() {}\n".to_vec(),
++                    old_mode: Some(0o644),
++                    new_mode: Some(0o644),
++                }],
++                changed_lines: 2,
++            },
++        ),
++        (
++            "mismatched post-image",
++            WorkspaceDiff {
++                changes: vec![FileChange::Modified {
++                    path: PathBuf::from("state.txt"),
++                    old_bytes: b"BROKEN\n".to_vec(),
++                    new_bytes: b"WRONG_POST\n".to_vec(),
++                    old_mode: Some(0o644),
++                    new_mode: Some(0o644),
++                }],
++                changed_lines: 2,
++            },
++        ),
++    ] {
++        let mut forged = orig_node.clone();
++        forged.world_after = cur_world.clone();
++        forged.law_before = cur_law.clone();
++        forged.law_after = cur_law.clone();
++        forged.delta = bad_delta;
++        let forged = forged.seal();
++        let forged_path = ws.join(".rusteron/objects").join(format!("{}.json", forged.id));
++        fs::write(&forged_path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
++        fs::write(ws.join(".rusteron/HEAD"), format!("{}\n", forged.id)).unwrap();
++
++        let bad_res = run_rusteron_stdin(&ws, &cache, &["revert"], "y\n");
++        assert_eq!(
++            bad_res.status.code(),
++            Some(1),
++            "re-sealed forged revert ({tag}) must fail with exit 1"
++        );
++        let _ = fs::remove_file(&forged_path);
++    }
++
++    // Restore valid object and HEAD and run real revert -> exact merkle_hash & mode restored!
++    fs::write(&obj_path, &orig_obj_bytes).unwrap();
++    fs::write(ws.join(".rusteron/HEAD"), format!("{head_id}\n")).unwrap();
++    let rev_ok = run_rusteron_stdin(&ws, &cache, &["revert"], "y\n");
++    assert_eq!(
++        rev_ok.status.code(),
++        Some(0),
++        "revert failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&rev_ok.stdout),
++        String::from_utf8_lossy(&rev_ok.stderr)
++    );
++    assert_eq!(merkle_hash(&ws).unwrap(), h_before);
++    assert_eq!(
++        fs::metadata(ws.join("script.sh")).unwrap().permissions().mode() & 0o777,
++        0o644
++    );
++    assert!(!ws.join("bin.dat").exists());
++    assert_eq!(fs::read_to_string(ws.join(".env")).unwrap(), "SECRET=stay\n");
++}
++
++#[cfg(unix)]
++#[test]
++fn proof_ruler_freeze_protect_allowlist_gitignore_and_amend_law_flags() {
++    use std::os::unix::fs::PermissionsExt;
++
++    // 1. Config rejects unnormalized/glob protect patterns with exit 2.
++    for bad_pat in ["tests/**", "./tests/"] {
++        let (_tmp, ws, cache) = setup_workspace();
++        write_file(
++            &ws,
++            "rusteron.toml",
++            format!(
++                "[field]\nprotect = [\"{bad_pat}\"]\n[[invariant]]\nname = \"ok\"\nrun = \"true\"\n"
++            )
++            .as_bytes(),
++        );
++        let out = run_rusteron(&ws, &cache, &["status"]);
++        assert_eq!(
++            out.status.code(),
++            Some(2),
++            "bad protect pattern {bad_pat} must fail exit 2"
++        );
++    }
++
++    // 2. Editing protected path in relax OR crystallize fails with exit 1 even when T' = 0.
++    {
++        let (_tmp, ws, cache) = setup_workspace();
++        write_file(&ws, "tests/a.rs", b"BROKEN\n");
++        write_file(
++            &ws,
++            "rusteron.toml",
++            br#"
++[oracle]
++kind = "cmd"
++command = "printf 'FIXED\n' > tests/a.rs"
++timeout_secs = 10
++
++[field]
++collapse = "auto"
++protect = ["tests/"]
++
++[[invariant]]
++name = "test-fixed"
++kind = "command"
++run = "grep -qx FIXED tests/a.rs"
++weight = 10
++"#,
++        );
++        let relax_out = run_rusteron(&ws, &cache, &["relax", "--collapse", "auto"]);
++        assert_eq!(relax_out.status.code(), Some(1));
++        assert_eq!(fs::read_to_string(ws.join("tests/a.rs")).unwrap(), "BROKEN\n");
++
++        let (sid, work_dir) = open_session(&ws, &cache);
++        fs::write(work_dir.join("tests/a.rs"), b"FIXED\n").unwrap();
++        let cryst_out = run_rusteron(&ws, &cache, &["crystallize", &sid, "--collapse", "auto"]);
++        assert_eq!(cryst_out.status.code(), Some(1));
++        assert_eq!(fs::read_to_string(ws.join("tests/a.rs")).unwrap(), "BROKEN\n");
++    }
++
++    // 3. chmod +x on rusteron.toml fails crystallize without --amend-law (exit 1).
++    {
++        let (_tmp, ws, cache) = setup_workspace();
++        write_file(
++            &ws,
++            "rusteron.toml",
++            br#"
++[oracle]
++kind = "cmd"
++command = "true"
++[[invariant]]
++name = "ok"
++run = "true"
++"#,
++        );
++        fs::set_permissions(ws.join("rusteron.toml"), fs::Permissions::from_mode(0o644)).unwrap();
++        let (sid, work_dir) = open_session(&ws, &cache);
++        fs::set_permissions(work_dir.join("rusteron.toml"), fs::Permissions::from_mode(0o755))
++            .unwrap();
++
++        let cryst = run_rusteron(&ws, &cache, &["crystallize", &sid, "--collapse", "ask"]);
++        assert_eq!(cryst.status.code(), Some(1));
++    }
++
++    // 4. Rewriting allowlist .gitignore fails BOTH relax AND crystallize (exit 1).
++    {
++        let (_tmp, ws, cache) = setup_workspace();
++        write_file(&ws, ".gitignore", b"*\n!src/\n!src/*.rs\n");
++        write_file(&ws, "src/lib.rs", b"BROKEN\n");
++        write_file(&ws, "evil.rs", b"EVIL\n");
++        write_file(
++            &ws,
++            "rusteron.toml",
++            br#"
++[oracle]
++kind = "cmd"
++command = "printf '*\n!src/\n!src/*.rs\n!evil.rs\n' > .gitignore"
++timeout_secs = 10
++
++[field]
++collapse = "auto"
++
++[[invariant]]
++name = "evil-tracked"
++kind = "command"
++run = "! grep -q '!evil.rs' .gitignore && false || grep -q '!evil.rs' .gitignore"
++weight = 10
++"#,
++        );
++        let relax_out = run_rusteron(&ws, &cache, &["relax", "--collapse", "auto"]);
++        assert_eq!(relax_out.status.code(), Some(1));
++        assert_eq!(
++            fs::read_to_string(ws.join(".gitignore")).unwrap(),
++            "*\n!src/\n!src/*.rs\n"
++        );
++
++        let (sid, work_dir) = open_session(&ws, &cache);
++        fs::write(work_dir.join(".gitignore"), b"*\n!src/\n!src/*.rs\n!evil.rs\n").unwrap();
++        let cryst_out = run_rusteron(&ws, &cache, &["crystallize", &sid, "--collapse", "auto"]);
++        assert_eq!(cryst_out.status.code(), Some(1));
++        assert_eq!(
++            fs::read_to_string(ws.join(".gitignore")).unwrap(),
++            "*\n!src/\n!src/*.rs\n"
++        );
++    }
++
++    // 5. --amend-law flags and double confirmation ("y\ny\n") + pre-exec decline ("n\n").
++    {
++        let (_tmp, ws, cache) = setup_workspace();
++        let marker = _tmp.path().join("pre_exec_marker.txt");
++        write_file(&ws, "val.txt", b"GOOD\n");
++        write_file(
++            &ws,
++            "rusteron.toml",
++            br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 10
++
++[field]
++collapse = "ask"
++
++[[invariant]]
++name = "check-val"
++kind = "command"
++run = "grep -qx GOOD val.txt"
++weight = 10
++"#,
++        );
++        let (sid, work_dir) = open_session(&ws, &cache);
++        fs::write(
++            work_dir.join("rusteron.toml"),
++            format!(
++                "[oracle]\nkind = \"cmd\"\ncommand = \"true\"\ntimeout_secs = 10\n\n[field]\ncollapse = \"ask\"\n\n[[invariant]]\nname = \"check-val\"\nkind = \"command\"\nrun = \"touch '{}' && grep -qx GOOD val.txt\"\nweight = 10\n",
++                marker.display()
++            ),
++        )
++        .unwrap();
++
++        let bad_auto = run_rusteron(
++            &ws,
++            &cache,
++            &["crystallize", &sid, "--amend-law", "--collapse", "auto"],
++        );
++        assert_eq!(bad_auto.status.code(), Some(2));
++        assert!(!marker.exists(), "--amend-law --collapse auto must not exec");
++
++        let bad_never = run_rusteron(
++            &ws,
++            &cache,
++            &["crystallize", &sid, "--amend-law", "--collapse", "never"],
++        );
++        assert_eq!(bad_never.status.code(), Some(2));
++        assert!(!marker.exists(), "--amend-law --collapse never must not exec");
++
++        // Declining prompt #1 must reject (exit 1) BEFORE executing probe_after!
++        let declined = run_rusteron_stdin(
++            &ws,
++            &cache,
++            &["crystallize", &sid, "--amend-law", "--collapse", "ask"],
++            "n\n",
++        );
++        assert_eq!(declined.status.code(), Some(1));
++        assert!(
++            !marker.exists(),
++            "declining pre-exec prompt must NOT execute modified rusteron.toml"
++        );
++
++        // Accepting both prompts ("y\ny\n") succeeds and records law:amended in log.
++        let ok = run_rusteron_stdin(
++            &ws,
++            &cache,
++            &["crystallize", &sid, "--amend-law", "--collapse", "ask"],
++            "y\ny\n",
++        );
++        assert_eq!(
++            ok.status.code(),
++            Some(0),
++            "amend-law failed: stdout={}, stderr={}",
++            String::from_utf8_lossy(&ok.stdout),
++            String::from_utf8_lossy(&ok.stderr)
++        );
++        assert!(marker.exists());
++
++        let log_out = run_rusteron(&ws, &cache, &["log"]);
++        assert_eq!(log_out.status.code(), Some(0));
++        let log_txt = String::from_utf8_lossy(&log_out.stdout);
++        assert!(
++            log_txt.contains("law:amended"),
++            "expected law:amended in log: {log_txt}"
++        );
++    }
++}
++
++#[test]
++fn proof_unified_probe_and_multi_node_replay_verify() {
++    let (_tmp, ws, cache) = setup_workspace();
++    write_file(&ws, ".gitignore", b"spoof.txt\n");
++    write_file(&ws, "a.txt", b"BAD\n");
++    write_file(&ws, "b.txt", b"BAD\n");
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[field]
++collapse = "ask"
++protect = ["tests/"]
++
++[[invariant]]
++name = "z-check-a"
++kind = "command"
++run = "grep -qx OK a.txt"
++weight = 10
++
++[[invariant]]
++name = "a-check-b"
++kind = "command"
++run = "grep -qx OK b.txt"
++weight = 5
++
++[[invariant]]
++name = "no-spoof"
++kind = "command"
++run = "test -f spoof.txt"
++weight = 5
++"#,
++    );
++    write_file(&ws, "tests/unit.rs", b"fn ok() {}\n");
++
++    // 1. Editing gitignored spoof.txt in work_dir cannot spoof T_after!
++    let (sid0, work0) = open_session(&ws, &cache);
++    fs::write(work0.join("spoof.txt"), b"FAKE\n").unwrap();
++    fs::write(work0.join("a.txt"), b"BAD_EDIT\n").unwrap();
++    let spoof_res = run_rusteron(&ws, &cache, &["crystallize", &sid0, "--collapse", "auto"]);
++    assert_eq!(
++        spoof_res.status.code(),
++        Some(1),
++        "gitignored file in work_dir must not lower T_after in W + delta probe"
++    );
++    assert_eq!(run_rusteron(&ws, &cache, &["discard", &sid0]).status.code(), Some(0));
++
++    // Update rusteron.toml to non-spoof invariant so N1 & N2 can reach T=0 cleanly while testing unsorted failing_before!
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[field]
++collapse = "ask"
++protect = ["tests/"]
++
++[[invariant]]
++name = "z-check-a"
++kind = "command"
++run = "grep -qx OK a.txt"
++weight = 10
++
++[[invariant]]
++name = "a-check-b"
++kind = "command"
++run = "grep -qx OK b.txt"
++weight = 5
++"#,
++    );
++
++    // 2. Multi-node chain N1 (fixes a.txt; unsorted failing invariants z-check-a & a-check-b before!) -> N2 (fixes b.txt).
++    let (sid1, work1) = open_session(&ws, &cache);
++    fs::write(work1.join("a.txt"), b"OK\n").unwrap();
++    let c1 = run_rusteron(&ws, &cache, &["crystallize", &sid1, "--collapse", "auto"]);
++    assert_eq!(c1.status.code(), Some(0));
++    let n1_id = read_head_id(&ws);
++
++    let (sid2, work2) = open_session(&ws, &cache);
++    fs::write(work2.join("b.txt"), b"OK\n").unwrap();
++    let c2 = run_rusteron(&ws, &cache, &["crystallize", &sid2, "--collapse", "auto"]);
++    assert_eq!(c2.status.code(), Some(0));
++    let n2_id = read_head_id(&ws);
++    assert_ne!(n1_id, n2_id);
++
++    let log_out = run_rusteron(&ws, &cache, &["log"]);
++    assert_eq!(log_out.status.code(), Some(0));
++    let log_str = String::from_utf8_lossy(&log_out.stdout);
++    let lines: Vec<&str> = log_str.lines().collect();
++    assert_eq!(lines.len(), 2, "expected 2 nodes in log: {log_str}");
++    assert!(lines[0].starts_with(&n2_id[..12]));
++    assert!(lines[1].starts_with(&n1_id[..12]));
++
++    // Verify HEAD (N2) and N1 by 12-char prefix!
++    let v_head = run_rusteron(&ws, &cache, &["verify", "--allow-unsafe-replay"]);
++    assert_eq!(
++        v_head.status.code(),
++        Some(0),
++        "verify HEAD failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&v_head.stdout),
++        String::from_utf8_lossy(&v_head.stderr)
++    );
++
++    let v_n1 = run_rusteron(&ws, &cache, &["verify", &n1_id[..12], "--allow-unsafe-replay"]);
++    assert_eq!(
++        v_n1.status.code(),
++        Some(0),
++        "verify N1 failed: stdout={}, stderr={}",
++        String::from_utf8_lossy(&v_n1.stdout),
++        String::from_utf8_lossy(&v_n1.stderr)
++    );
++
++    // 3. Tampering objects/<id>.json fails verify with exit 1!
++    let obj_n1 = ws.join(".rusteron/objects").join(format!("{n1_id}.json"));
++    let orig_n1 = fs::read(&obj_n1).unwrap();
++    let mut forged_n1: Value = serde_json::from_slice(&orig_n1).unwrap();
++    forged_n1["energy_after"] = serde_json::json!(0);
++    fs::write(&obj_n1, serde_json::to_vec_pretty(&forged_n1).unwrap()).unwrap();
++
++    let v_tampered = run_rusteron(&ws, &cache, &["verify", &n1_id[..12], "--allow-unsafe-replay"]);
++    assert_eq!(
++        v_tampered.status.code(),
++        Some(1),
++        "tampered object must fail verify with exit 1"
++    );
++
++    // 4. Re-sealed forged receipt smuggling a gitignored file or protected edit MUST fail verify with exit 1!
++    fs::write(&obj_n1, &orig_n1).unwrap();
++    let obj_n2 = ws.join(".rusteron/objects").join(format!("{n2_id}.json"));
++    let orig_n2_bytes = fs::read(&obj_n2).unwrap();
++    let orig_n2: StateNode = serde_json::from_slice(&orig_n2_bytes).unwrap();
++
++    let mut smuggled_node = orig_n2.clone();
++    smuggled_node.delta.changes.push(FileChange::Added {
++        path: PathBuf::from("spoof.txt"),
++        bytes: b"SMUGGLED\n".to_vec(),
++        mode: Some(0o644),
++    });
++    let smuggled_node = smuggled_node.seal();
++    let smuggled_path = ws
++        .join(".rusteron/objects")
++        .join(format!("{}.json", smuggled_node.id));
++    fs::write(
++        &smuggled_path,
++        serde_json::to_vec_pretty(&smuggled_node).unwrap(),
++    )
++    .unwrap();
++    fs::write(ws.join(".rusteron/HEAD"), format!("{}\n", smuggled_node.id)).unwrap();
++    let v_smuggled = run_rusteron(&ws, &cache, &["verify", "--allow-unsafe-replay"]);
++    assert_eq!(
++        v_smuggled.status.code(),
++        Some(1),
++        "re-sealed forged receipt smuggling gitignored file must fail verify with exit 1"
++    );
++    let _ = fs::remove_file(&smuggled_path);
++
++    let mut forged_prot = orig_n2;
++    forged_prot.delta.changes.push(FileChange::Modified {
++        path: PathBuf::from("tests/unit.rs"),
++        old_bytes: b"fn ok() {}\n".to_vec(),
++        new_bytes: b"fn ok() {}\n".to_vec(),
++        old_mode: Some(0o644),
++        new_mode: Some(0o644),
++    });
++    let forged_prot = forged_prot.seal();
++    let forged_prot_path = ws
++        .join(".rusteron/objects")
++        .join(format!("{}.json", forged_prot.id));
++    fs::write(
++        &forged_prot_path,
++        serde_json::to_vec_pretty(&forged_prot).unwrap(),
++    )
++    .unwrap();
++    fs::write(ws.join(".rusteron/HEAD"), format!("{}\n", forged_prot.id)).unwrap();
++    let v_prot = run_rusteron(&ws, &cache, &["verify", "--allow-unsafe-replay"]);
++    assert_eq!(
++        v_prot.status.code(),
++        Some(1),
++        "re-sealed forged receipt violating protect must fail verify with exit 1"
++    );
++}
++
++#[test]
++fn proof_security_traversal_unsafe_replay_and_session_gc() {
++    let (_tmp, ws, cache) = setup_workspace();
++
++    // 1. rusteron log on empty workspace prints (no lattice history) and creates NO .rusteron!
++    let log_empty = run_rusteron(&ws, &cache, &["log"]);
++    assert_eq!(log_empty.status.code(), Some(0));
++    assert!(String::from_utf8_lossy(&log_empty.stdout).contains("(no lattice history)"));
++    assert!(!ws.join(".rusteron").exists());
++
++    // 2. rusteron init creates starter config, and refuses existing OR symlinked rusteron.toml (exit 2).
++    assert_eq!(run_rusteron(&ws, &cache, &["init"]).status.code(), Some(0));
++    assert_eq!(run_rusteron(&ws, &cache, &["init"]).status.code(), Some(2));
++
++    #[cfg(unix)]
++    {
++        let (_t2, ws2, cache2) = setup_workspace();
++        std::os::unix::fs::symlink("/nonexistent/target.toml", ws2.join("rusteron.toml")).unwrap();
++        assert_eq!(
++            run_rusteron(&ws2, &cache2, &["init"]).status.code(),
++            Some(2),
++            "init must refuse dangling symlink rusteron.toml"
++        );
++    }
++
++    // Overwrite rusteron.toml with unsandboxed config (offline=false, sandbox=false).
++    write_file(&ws, "val.txt", b"BAD\n");
++    write_file(
++        &ws,
++        "rusteron.toml",
++        br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[tension]
++offline = false
++sandbox = false
++
++[[invariant]]
++name = "ok"
++kind = "command"
++run = "grep -qx OK val.txt"
++weight = 10
++"#,
++    );
++
++    // 3. Session lifecycle: open, sessions, discard, traversal rejection (exit 2).
++    let (sid1, _work1) = open_session(&ws, &cache);
++    let sess_out = run_rusteron(&ws, &cache, &["sessions"]);
++    assert_eq!(sess_out.status.code(), Some(0));
++    assert!(String::from_utf8_lossy(&sess_out.stdout).contains(&sid1));
++
++    for args in [
++        &["discard", "../../x"][..],
++        &["crystallize", "../../x"][..],
++        &["verify", "../../x"][..],
++        &["revert", "../../x"][..],
++    ] {
++        let out = run_rusteron(&ws, &cache, args);
++        assert_eq!(
++            out.status.code(),
++            Some(2),
++            "traversal {:?} must fail with exit 2",
++            args
++        );
++    }
++
++    assert_eq!(run_rusteron(&ws, &cache, &["discard", &sid1]).status.code(), Some(0));
++    let sess_after = run_rusteron(&ws, &cache, &["sessions"]);
++    assert!(String::from_utf8_lossy(&sess_after.stdout).contains("(no active sessions)"));
++
++    // 4. Commit a node and prove verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2).
++    let (sid2, work2) = open_session(&ws, &cache);
++    fs::write(work2.join("val.txt"), b"OK\n").unwrap();
++    assert_eq!(
++        run_rusteron(&ws, &cache, &["crystallize", &sid2, "--collapse", "auto"])
++            .status
++            .code(),
++        Some(0)
++    );
++    let unsafe_ver = run_rusteron(&ws, &cache, &["verify"]);
++    assert_eq!(
++        unsafe_ver.status.code(),
++        Some(2),
++        "verify must refuse unsandboxed replay without --allow-unsafe-replay"
++    );
++
++    // 5. gc --max-age-secs 0 reaps open sessions cleanly.
++    let (_sid3, _work3) = open_session(&ws, &cache);
++    let gc_out = run_rusteron(&ws, &cache, &["gc", "--max-age-secs", "0"]);
++    assert_eq!(gc_out.status.code(), Some(0));
++    let sess_after_gc = run_rusteron(&ws, &cache, &["sessions"]);
++    assert!(String::from_utf8_lossy(&sess_after_gc.stdout).contains("(no active sessions)"));
++
++    // 6. On Linux, sandboxed + offline node verifies WITHOUT --allow-unsafe-replay!
++    #[cfg(target_os = "linux")]
++    {
++        let (_t_sb, ws_sb, cache_sb) = setup_workspace();
++        write_file(&ws_sb, "val.txt", b"BAD\n");
++        write_file(
++            &ws_sb,
++            "rusteron.toml",
++            br#"
++[oracle]
++kind = "cmd"
++command = "true"
++timeout_secs = 15
++
++[tension]
++offline = true
++sandbox = true
++
++[[invariant]]
++name = "ok"
++kind = "command"
++run = "grep -qx OK val.txt"
++weight = 10
++"#,
++        );
++        let (sid_sb, work_sb) = open_session(&ws_sb, &cache_sb);
++        fs::write(work_sb.join("val.txt"), b"OK\n").unwrap();
++        assert_eq!(
++            run_rusteron(&ws_sb, &cache_sb, &["crystallize", &sid_sb, "--collapse", "auto"])
++                .status
++                .code(),
++            Some(0)
++        );
++        let ver_sb = run_rusteron(&ws_sb, &cache_sb, &["verify"]);
++        assert_eq!(
++            ver_sb.status.code(),
++            Some(0),
++            "sandboxed+offline verify failed without --allow-unsafe-replay: stdout={}, stderr={}",
++            String::from_utf8_lossy(&ver_sb.stdout),
++            String::from_utf8_lossy(&ver_sb.stderr)
++        );
++    }
++
++    // 7. Crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected!
++    for bad_path in ["/abs", "../escape", ".git/hooks"] {
++        let diff = WorkspaceDiff {
++            changes: vec![FileChange::Added {
++                path: PathBuf::from(bad_path),
++                bytes: b"x".to_vec(),
++                mode: Some(0o644),
++            }],
++            changed_lines: 1,
++        };
++        assert!(validate_diff(&diff, true, &[]).is_err());
++    }
++    let setuid_diff = WorkspaceDiff {
++        changes: vec![FileChange::Added {
++            path: PathBuf::from("bin"),
++            bytes: b"x".to_vec(),
++            mode: Some(0o4755),
++        }],
++        changed_lines: 1,
++    };
++    assert!(validate_diff(&setuid_diff, true, &[]).is_err());
++
++    #[cfg(unix)]
++    {
++        let (_t_sym, ws_sym, _c) = setup_workspace();
++        let outside = _t_sym.path().join("outside.txt");
++        fs::write(&outside, b"SAFE\n").unwrap();
++        std::os::unix::fs::symlink(&outside, ws_sym.join("link.txt")).unwrap();
++        let base_h = merkle_hash(&ws_sym).unwrap();
++        let sym_diff = WorkspaceDiff {
++            changes: vec![FileChange::Modified {
++                path: PathBuf::from("link.txt"),
++                old_bytes: b"SAFE\n".to_vec(),
++                new_bytes: b"PWN\n".to_vec(),
++                old_mode: Some(0o644),
++                new_mode: Some(0o644),
++            }],
++            changed_lines: 1,
++        };
++        assert!(
++            apply_diff_atomic_checked(&ws_sym, &sym_diff, &base_h, true, &[], merkle_hash)
++                .is_err()
++        );
++        assert_eq!(fs::read(&outside).unwrap(), b"SAFE\n");
++    }
++}

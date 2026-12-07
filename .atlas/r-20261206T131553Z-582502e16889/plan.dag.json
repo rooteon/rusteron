@@ -1,0 +1,184 @@
+{
+  "nodes": {
+    "world_config": {
+      "kind": "LEAF",
+      "depth": 0,
+      "deps": [],
+      "scope_paths": [
+        "src/world.rs",
+        "src/config.rs"
+      ],
+      "success_criteria_subset": [
+        "Ruler Freeze (protect & allowlist .gitignore): editing protected paths (protect = [\"tests/\"]), chmod +x rusteron.toml, or rewriting an allowlist .gitignore (*\\n!evil.rs) fails both relax and crystallize even at T'=0; protect = [\"tests/**\"] and [\"./tests/\"] fail config validation (exit 2); --amend-law --collapse auto and --amend-law --collapse never (when rusteron.toml changed) fail exit 2."
+      ],
+      "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+      "children": [],
+      "parent": null
+    },
+    "tension_oracle": {
+      "kind": "LEAF",
+      "depth": 0,
+      "deps": [],
+      "scope_paths": [
+        "src/tension.rs",
+        "src/oracle.rs"
+      ],
+      "success_criteria_subset": [
+        "Zero Regression & Self-Hosting: all 46 existing tests pass unchanged (with src/cow.rs:169 updated to resolve_cache_dir_with_base), cargo clippy --all-targets -- -D warnings is clean, Cargo.toml adds zero new crates, and rusteron status passes on /home/null/Documents/rusteron without mutating live W or .rusteron/.",
+        "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+      ],
+      "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+      "children": [],
+      "parent": null
+    },
+    "cow": {
+      "kind": "LEAF",
+      "depth": 0,
+      "deps": [],
+      "scope_paths": [
+        "src/cow.rs"
+      ],
+      "success_criteria_subset": [
+        "Zero Regression & Self-Hosting: all 46 existing tests pass unchanged (with src/cow.rs:169 updated to resolve_cache_dir_with_base), cargo clippy --all-targets -- -D warnings is clean, Cargo.toml adds zero new crates, and rusteron status passes on /home/null/Documents/rusteron without mutating live W or .rusteron/.",
+        "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+      ],
+      "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+      "children": [],
+      "parent": null
+    },
+    "collapse": {
+      "kind": "LEAF",
+      "depth": 0,
+      "deps": [
+        "world_config"
+      ],
+      "scope_paths": [
+        "src/collapse.rs"
+      ],
+      "success_criteria_subset": [
+        "All-or-Nothing Rollback & Bidirectional Swaps: mid-batch OS write failure in apply_diff_atomic_checked restores exact pre-existing bytes/Unix mode (and re-creates pruned dirs for rolled-back deletes) from Existed/Absent descriptors; file <-> dir swaps (both file->dir/sub and dir/sub->file) diff, apply, and revert cleanly.",
+        "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+      ],
+      "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+      "children": [],
+      "parent": null
+    },
+    "lattice_gate_cli": {
+      "kind": "LEAF",
+      "depth": 0,
+      "deps": [
+        "world_config",
+        "tension_oracle",
+        "cow",
+        "collapse"
+      ],
+      "scope_paths": [
+        "src/lib.rs",
+        "src/lattice.rs",
+        "src/session.rs",
+        "src/field.rs",
+        "src/gate.rs",
+        "src/main.rs",
+        "tests/v10_lattice_proof.rs"
+      ],
+      "success_criteria_subset": [
+        "Zero Regression & Self-Hosting: all 46 existing tests pass unchanged (with src/cow.rs:169 updated to resolve_cache_dir_with_base), cargo clippy --all-targets -- -D warnings is clean, Cargo.toml adds zero new crates, and rusteron status passes on /home/null/Documents/rusteron without mutating live W or .rusteron/.",
+        "All-or-Nothing Rollback & Bidirectional Swaps: mid-batch OS write failure in apply_diff_atomic_checked restores exact pre-existing bytes/Unix mode (and re-creates pruned dirs for rolled-back deletes) from Existed/Absent descriptors; file <-> dir swaps (both file->dir/sub and dir/sub->file) diff, apply, and revert cleanly.",
+        "Unitarity (revert): in a workspace with NO .git/, open -> edit (binary + chmod +x) -> crystallize -> revert restores exact merkle_hash(W) and Unix permissions; revert rejects forged diffs touching gitignored files, protected paths, or mismatched post-images with exit 1.",
+        "Ruler Freeze (protect & allowlist .gitignore): editing protected paths (protect = [\"tests/\"]), chmod +x rusteron.toml, or rewriting an allowlist .gitignore (*\\n!evil.rs) fails both relax and crystallize even at T'=0; protect = [\"tests/**\"] and [\"./tests/\"] fail config validation (exit 2); --amend-law --collapse auto and --amend-law --collapse never (when rusteron.toml changed) fail exit 2.",
+        "Unified W \u2295 \u0394 & Replay Verification: editing a gitignored file in $W_PRIME cannot spoof T'=0; pure shell edit -> crystallize -> log -> verify passes (including multi-node N1->N2 chains, <id_12> prefixes, and >=2 unsorted failing invariants); tampering objects/<id>.json, smuggling gitignored files into delta, or forging a receipt violating protect fails verify with exit 1.",
+        "Security Proofs: session/node ID traversal (../../x) rejected (exit 2); crafted WorkspaceDiff with /abs, .., .git/hooks, setuid 0o4755, or existing symlink rejected; verify refuses unsandboxed replay without --allow-unsafe-replay (exit 2); status/watch/hook-stop/run_relaxation execute zero invariants on live W or .rusteron/; resolve_cache_dir rejects self-recursive cache roots and unsafe temp permissions."
+      ],
+      "verify_cmd": "cargo test && cargo clippy --all-targets -- -D warnings",
+      "children": [],
+      "parent": null
+    }
+  },
+  "risk_features": {
+    "world_config": {
+      "archetype": "security",
+      "scope_loc": 140,
+      "criteria_count": 1,
+      "has_existing_tests": true
+    },
+    "tension_oracle": {
+      "archetype": "security",
+      "scope_loc": 160,
+      "criteria_count": 2,
+      "has_existing_tests": true
+    },
+    "cow": {
+      "archetype": "security",
+      "scope_loc": 120,
+      "criteria_count": 2,
+      "has_existing_tests": true
+    },
+    "collapse": {
+      "archetype": "security",
+      "scope_loc": 220,
+      "criteria_count": 2,
+      "has_existing_tests": true
+    },
+    "lattice_gate_cli": {
+      "archetype": "security",
+      "scope_loc": 900,
+      "criteria_count": 6,
+      "has_existing_tests": true
+    }
+  },
+  "meta": {
+    "depth_max": 4,
+    "node_max": 12,
+    "gas_remaining": 31,
+    "next_seq": 0
+  },
+  "jobs": [
+    {
+      "job_id": "world_config#0",
+      "node_id": "world_config",
+      "kind": "LEAF",
+      "deps": [],
+      "attempts": 0,
+      "state": "DONE"
+    },
+    {
+      "job_id": "tension_oracle#0",
+      "node_id": "tension_oracle",
+      "kind": "LEAF",
+      "deps": [],
+      "attempts": 0,
+      "state": "DONE"
+    },
+    {
+      "job_id": "cow#0",
+      "node_id": "cow",
+      "kind": "LEAF",
+      "deps": [],
+      "attempts": 0,
+      "state": "DONE"
+    },
+    {
+      "job_id": "collapse#0",
+      "node_id": "collapse",
+      "kind": "LEAF",
+      "deps": [
+        "world_config#0"
+      ],
+      "attempts": 0,
+      "state": "DONE"
+    },
+    {
+      "job_id": "lattice_gate_cli#0",
+      "node_id": "lattice_gate_cli",
+      "kind": "LEAF",
+      "deps": [
+        "world_config#0",
+        "tension_oracle#0",
+        "cow#0",
+        "collapse#0"
+      ],
+      "attempts": 0,
+      "state": "DONE"
+    }
+  ]
+}

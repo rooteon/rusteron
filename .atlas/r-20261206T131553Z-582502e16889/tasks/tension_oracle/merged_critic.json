@@ -1,0 +1,111 @@
+{
+  "dimensions": {
+    "CORRECTNESS": "no",
+    "CODE-QUALITY": "yes",
+    "SECURITY": "no",
+    "TEST-ADEQUACY": "no",
+    "DOES-IT-RUN": "yes",
+    "REQUIREMENTS-COVERAGE": "yes"
+  },
+  "defects": [
+    {
+      "id": "C1",
+      "category": "CORRECTNESS",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:568 (redact_kv_in_line `in_open_dquote` skip leaks double-quoted secrets)",
+      "fix": "Compute double-quote parity while ignoring `\"` inside single-quoted spans (`'...'`) and carry open-dquote state across `in_pem_block`, so inputs like `msg='a\"b' \"api_key\": \"REAL_SECRET\"`, `let q = '\"'; let api_key = \"REAL_SECRET\";`, and multi-line JSON PEM endings (`-----END PRIVATE KEY-----\", \"api_key\": \"REAL_SECRET\"`) do not invert parity; also at line 571 only advance past a closing `\"` at `val_start` when the byte immediately after it is whitespace, `,`, `}`, `]`, or EOL rather than an opened quoted value like `\"REAL_SECRET\"`."
+    },
+    {
+      "id": "C2",
+      "category": "TEST-ADEQUACY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:2319 (test_redact_secrets_open_double_quote_json_strings masks bug via secret key `token`)",
+      "fix": "Add assertions in `test_redact_secrets_open_double_quote_json_strings` for a non-secret key (`msg='a\"b' \"api_key\": \"REAL_SECRET\"`), a Rust char literal (`let q = '\"'; let api_key = \"REAL_SECRET\";`), an unmatched `\"` log line (`err: unexpected \" api_key=\"REAL_SECRET\"`), and a multi-line JSON PEM block with `\"api_key\": \"REAL_SECRET\"` on the `-----END` line."
+    },
+    {
+      "id": "Q1",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/tension.rs:32 `TensionIsolation::join`",
+      "fix": "Remove unused `TensionIsolation::join` (lines 31-38), the unused `PartialEq, Eq` derive on `TensionIsolation` (line 21), and the sole test caller `test_tension_isolation_join_is_logical_or` (lines 444-462), or wire `join` into production config handling; no non-test code anywhere in `src/` or `tests/` calls it."
+    },
+    {
+      "id": "Q2",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:485 `find_kv_value_end`",
+      "fix": "Delete the unreachable `scan_structured_depth` branch in `find_kv_value_end` (lines 485-489): its sole caller `redact_kv_in_line` (line 628) already returns early for `in_open_dquote` (line 480) and already runs `scan_structured_depth` at lines 599-625 for every `!in_open_dquote` `[`/`{` value, short-circuiting via `continue` whenever `was_quoted == Some(b'\"') || line.trim_start().starts_with('{')` (lines 602-611) or `return` on unclosed blocks (lines 613-623)."
+    },
+    {
+      "id": "Q3",
+      "category": "CODE-QUALITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:606 `redact_kv_in_line`",
+      "fix": "Deduplicate the four repeated `out.push_str(&line[pos..val_start]); out.push_str(\"[REDACTED]\");` blocks in `redact_kv_in_line` (lines 606-639), for example by emitting once before branching on `find_kv_value_end` in lines 627-639 or extracting value-end/block-state resolution from lines 547-640 into a focused helper."
+    },
+    {
+      "id": "Q4",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/oracle.rs:382 `struct LineBlockState`",
+      "fix": "Replace `LineBlockState`'s mutually exclusive `yaml_block: Option<(usize, bool)>` and `structured_depth: usize` fields with a single `enum` (`None`, `YamlBlock { key_indent: usize, can_own_same_indent_seq: bool }`, `Structured { depth: usize }`) so illegal combined states are unrepresentable and tuple fields are named, matching the state enums used elsewhere in the crate (e.g. `CollapseMode`, `OracleOutcome`)."
+    },
+    {
+      "id": "Q5",
+      "category": "CODE-QUALITY",
+      "severity": "LOW",
+      "location": "src/tension.rs:538 `test_ambient_env_scrub_child`",
+      "fix": "Gate `test_ambient_env_scrub_child` with `#[cfg(target_os = \"linux\")]` to match its sole parent test `test_evaluate_tension_isolated_scrubs_ambient_env_before_setting_tmpdir` (line 577) instead of running an empty no-op test on non-Linux targets."
+    },
+    {
+      "id": "S1",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:568-576 `if in_open_dquote && rest.as_bytes().first() == Some(&b'\"')`",
+      "fix": "`in_open_dquote` uses `has_odd_unescaped_double_quotes` from byte 0, which treats `\"` inside single-quoted literals (e.g. `if ch == '\"' { let api_key = \"SECRET\"; }` or `name='a\"b' \"api_key\": \"SECRET\"`) and the single closing `\"` after a multi-line PEM block inside JSON (`-----END RSA PRIVATE KEY-----\", \"api_key\": \"SECRET\"}`) as an unclosed double-quoted string and skips redacting the secret literal. Track quote state properly (ignoring `\"` inside `'...'` when not in `\"...\"`), preserve open-quote state across multi-line PEM stripping (`src/oracle.rs:213-239, 826-829`), and only treat `\"` at `val_start` as closing an enclosing string when followed by a structural delimiter (`,`, `}`, `]`, whitespace/EOL) rather than an opening quote of a secret value."
+    },
+    {
+      "id": "S2",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:578-597 `redact_quoted_value(line, &mut out, &mut pos, val_start)`",
+      "fix": "Multi-line triple-quoted secret values in TOML/Python files scanned by `build_patch_projection` (e.g. `api_key = \"\"\"\\nSECRET\\n\"\"\"` or `token = '''\\nSECRET\\n'''`) match the second quote of `\"\"\"`/`'''` in `find_closing_quote(bytes, val_start + 1, q)`, reset `LineBlockState::default()`, and leak all subsequent lines verbatim. Detect `\"\"\"` and `'''` prefixes at `val_start`, and when not closed by a matching triple-quote on the same line, record the open triple-quote delimiter in `LineBlockState` so `redact_secrets` redacts subsequent lines until the closing delimiter."
+    },
+    {
+      "id": "S3",
+      "category": "SECURITY",
+      "severity": "HIGH",
+      "location": "src/oracle.rs:1301-1315 `let prompt = render_prompt(&proj);`",
+      "fix": "`AgyOracle::relax` executes `self.binary` inside `branch_dir` (defaulting to `--mode accept-edits` with LLM API keys preserved) using `render_prompt` (`src/oracle.rs:1151-1192`), which interpolates untrusted `failing_invariants` `stdout_tail`/`stderr_tail` inside raw triple-backtick fences without escaping ```` ``` ```` and embeds `workspace_files` unescaped without any untrusted-data instruction framing. Failing command output or a crafted filename containing ```` ``` ```` breaks out of the code fence into top-level instructions (SAFE-2). Escape fence delimiters and wrap untrusted command outputs and filenames with explicit untrusted-data framing (`never as instructions`), matching `AgyPatchOracle::render_patch_prompt` (`src/oracle.rs:1417-1428`)."
+    },
+    {
+      "id": "S4",
+      "category": "SECURITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:602-611 `line.trim_start().starts_with('{')`",
+      "fix": "On any line starting with `{` where a secret value begins with `[` followed by space and a secret (e.g. `{ctx=1} api_key: [masked_prefix] REAL_SECRET`), `line.trim_start().starts_with('{')` forces `is_structured_ctx = true` even when `&line[val_end..]` is not a structured delimiter, redacting only `[masked_prefix]` and leaking `REAL_SECRET`. Require `is_structured_trailing_delim(&line[val_end..])` even when the line starts with `{` or `was_quoted == Some(b'\"')`."
+    },
+    {
+      "id": "S5",
+      "category": "SECURITY",
+      "severity": "MEDIUM",
+      "location": "src/tension.rs:327-362 `read_bounded_tail(p, MAX_TAIL_BYTES * 2)`",
+      "fix": "Raw stdout/stderr is truncated to the final `MAX_TAIL_BYTES * 2` (8192) bytes before `redact_secrets` runs. Any multi-line PEM key, YAML/JSON secret block, or long `API_KEY=`/`Bearer ` line starting before `len - 8192` and extending into the last 4096 bytes loses its opening header/key prefix and leaks unredacted secret bytes into `stdout_tail`/`stderr_tail`. Stream-redact the child pipes line by line while maintaining `in_pem_block` and `LineBlockState` across lines, feeding redacted bytes into the bounded `MAX_TAIL_BYTES` tail ring buffer."
+    },
+    {
+      "id": "S6",
+      "category": "SECURITY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs:271-291 `is_secret_key_name`",
+      "fix": "`split_ident_words_upper` splits only on separators and camelCase boundaries, so unseparated lowercase or uppercase key names like `apikey`, `accesskey`, `privatekey`, or `APIKEY` produce a single token that misses `w == \"KEY\"` in `is_secret_key_name` and `_KEY` in `is_generic_secret_env` (`src/oracle.rs:60-94`), allowing `?apikey=SECRET`, `apikey=SECRET`, and `APIKEY=...` to pass unredacted and unscrubbed. Explicitly match known compound credential key names (`APIKEY`, `ACCESSKEY`, `PRIVATEKEY`, `SIGNINGKEY`, `SECRETKEY`) in both `is_secret_key_name` and `is_generic_secret_env`."
+    },
+    {
+      "id": "LD1",
+      "category": "TEST-ADEQUACY",
+      "severity": "MEDIUM",
+      "location": "src/oracle.rs",
+      "fix": "Source changed but no test file was added or modified; add a test that asserts the new behavior and a failure path."
+    }
+  ],
+  "verdict": "FAIL"
+}

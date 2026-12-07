@@ -1,0 +1,15 @@
+{
+  "worktree_root": "/home/null/Documents/rusteron/.atlas/r-20261206T131553Z-582502e16889/tasks/lattice_gate_cli/worktree",
+  "baseline_tests_passing": 123,
+  "scope_paths": [
+    "src/lib.rs",
+    "src/lattice.rs",
+    "src/session.rs",
+    "src/field.rs",
+    "src/gate.rs",
+    "src/main.rs",
+    "tests/v10_lattice_proof.rs"
+  ],
+  "zero_new_crates": true,
+  "external_field_params_callers_in_tests": false
+}
