@@ -721,6 +721,7 @@ fn clone_regular_file_fd(
     src_path: &Path,
     dst_path: &Path,
     perms: fs::Permissions,
+    modified: Option<SystemTime>,
 ) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -728,6 +729,9 @@ fn clone_regular_file_fd(
             Ok(()) => {
                 let res = (|| -> Result<()> {
                     let (dst_file, _) = open_regular_file_no_follow(dst_path)?;
+                    if let Some(mtime) = modified {
+                        let _ = dst_file.set_modified(mtime);
+                    }
                     dst_file
                         .set_permissions(perms)
                         .with_context(|| format!("setting permissions on {}", dst_path.display()))
@@ -768,6 +772,9 @@ fn clone_regular_file_fd(
             std::io::copy(src_file, &mut dst_file).with_context(|| {
                 format!("copying {} -> {}", src_path.display(), dst_path.display())
             })?;
+        }
+        if let Some(mtime) = modified {
+            let _ = dst_file.set_modified(mtime);
         }
         dst_file
             .set_permissions(perms)
@@ -926,7 +933,8 @@ fn clone_tree_cow_inner(
             OpenedEntry::RegularFile(mut src_file, fd_meta) => {
                 ensure_dst_absent(&dst_path)?;
                 let perms = fs::Permissions::from_mode(fd_meta.mode() & 0o777);
-                clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms)?;
+                let modified = fd_meta.modified().ok();
+                clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms, modified)?;
             }
             OpenedEntry::Special => {
                 // Special files (FIFOs, sockets, devices) are safely skipped without opening.
@@ -961,7 +969,8 @@ fn clone_tree_cow_inner(src: &Path, dst: &Path, uid: u32) -> Result<()> {
             ensure_dst_absent(&dst_path)?;
             let (mut src_file, fd_meta) = open_regular_file_no_follow(&src_path)?;
             let perms = fd_meta.permissions();
-            clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms)?;
+            let modified = fd_meta.modified().ok();
+            clone_regular_file_fd(&mut src_file, &src_path, &dst_path, perms, modified)?;
         }
     }
     Ok(())
@@ -2378,5 +2387,49 @@ mod tests {
         );
 
         fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_clone_tree_cow_preserves_mtime_including_readonly() {
+        let base = private_temp_dir();
+        let src = base.path().join("src");
+        let dst = base.path().join("dst");
+        dir_builder_0700(true).create(&src).unwrap();
+
+        let past = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let normal = src.join("normal.txt");
+        let ro = src.join("readonly.txt");
+        fs::write(&normal, b"hello\n").unwrap();
+        fs::write(&ro, b"frozen\n").unwrap();
+
+        OpenOptions::new()
+            .write(true)
+            .open(&normal)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&ro)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+
+        clone_tree_cow(&src, &dst).unwrap();
+
+        assert_eq!(fs::metadata(dst.join("normal.txt")).unwrap().modified().unwrap(), past);
+        assert_eq!(fs::metadata(dst.join("readonly.txt")).unwrap().modified().unwrap(), past);
+        assert_eq!(
+            fs::metadata(dst.join("readonly.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(dst.join("readonly.txt"), fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
